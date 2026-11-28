@@ -316,6 +316,12 @@
         "version": 2,
         "sha384": "5164908f4ff688042c2b7c0735593d84704359e3c4010288d2a7b74e5bbee0a0466385ccce3e6122929290ef1b2003bb"
       }
+    },
+    "maka-server": {
+      "platform/remote-transport/migrations/0001_directory.sql": {
+        "version": 1,
+        "sha384": "100b3ece2fbde69231191d5fce44ef2e3bea12a1ec79f590b34698997000e1b3825091ce2733664a49d4027d59116f5d"
+      }
     }
   }
 }

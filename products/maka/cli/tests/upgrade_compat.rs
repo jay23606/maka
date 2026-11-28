@@ -45,6 +45,8 @@
 mod execution_compat;
 #[path = "support/host.rs"]
 mod host;
+#[path = "support/maka_server_compat.rs"]
+mod maka_server_compat;
 
 use futures_util::{FutureExt, future::BoxFuture};
 use host::Host;
@@ -189,6 +191,8 @@ struct CapsuleManifest {
     project_mcp_trusted: bool,
     #[serde(default)]
     remote_relay_configured: bool,
+    #[serde(default)]
+    maka_server: Option<maka_server_compat::Fixture>,
 }
 
 struct FixtureSecret;
@@ -1639,6 +1643,7 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             .await
             .unwrap();
         settings.close().await.unwrap();
+        let maka_server = Some(maka_server_compat::produce(bin, capsule_dir, &dirs).await);
         let migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
         CapsuleManifest {
             format_version: 1,
@@ -1668,6 +1673,7 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             host_pairing_invite: true,
             project_mcp_trusted: true,
             remote_relay_configured: true,
+            maka_server,
         }
     })
     .catch_unwind()
@@ -1846,6 +1852,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     let canonical_base = fs::canonicalize(capsule_dir).unwrap();
     let dirs = EnvDirs::in_base(&canonical_base);
     dirs.prepare();
+
+    if let Some(fixture) = &manifest.maka_server {
+        maka_server_compat::verify(capsule_dir, &dirs, fixture).await;
+    }
 
     // Snapshot the old canonical event before the Host runs migration 54.
     let queued_before = capture_queued_before_upgrade(&dirs.root, &manifest.primary_session_id);

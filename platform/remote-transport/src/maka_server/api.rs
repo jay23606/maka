@@ -1,0 +1,295 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+use super::{
+    directory::{self, Error, Store, TokenHash},
+    wire::*,
+};
+use crate::{Result, peer::validate_bearer};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use maka_remote_pairing::RelayEndpoint;
+use std::{sync::Arc, time::Duration};
+use tokio::sync::mpsc;
+
+#[derive(Clone)]
+pub(super) struct Api {
+    pub(super) store: Store,
+    pub(super) public: Arc<Public>,
+    pub(super) notifications: Option<mpsc::Sender<Notification>>,
+}
+
+pub(super) struct Public {
+    pub(super) server_url: String,
+    pub(super) cert_sha256: Option<String>,
+    pub(super) relay_urls: Vec<RelayEndpoint>,
+    pub(super) relay_auth_token: Option<String>,
+}
+
+type ApiResult<T> = std::result::Result<T, Error>;
+
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        let status = match &self {
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::Invalid(_) => StatusCode::BAD_REQUEST,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Internal(error) => {
+                tracing::error!(%error, "Maka Server directory operation failed");
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        (status, Json(serde_json::json!({"error": self.to_string()}))).into_response()
+    }
+}
+
+fn bearer(headers: &HeaderMap) -> ApiResult<&str> {
+    let (scheme, token) = headers
+        .get(AUTHORIZATION)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|header| header.split_once(' '))
+        .ok_or(Error::Unauthorized)?;
+    if !scheme.eq_ignore_ascii_case("bearer") || validate_bearer(token).is_err() {
+        return Err(Error::Unauthorized);
+    }
+    Ok(token)
+}
+
+pub(super) fn router(api: Api) -> Router {
+    Router::new()
+        .route("/api/v1/health", get(health))
+        .route("/api/v1/invites", post(invite))
+        .route("/api/v1/hosts/join", post(host_join))
+        .route("/api/v1/hosts/heartbeat", post(heartbeat))
+        .route("/api/v1/devices/join", post(device_join))
+        .route("/api/v1/directory", get(directory))
+        .route("/api/v1/devices/revoke", post(revoke))
+        .route("/api/v1/notify", post(notify))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(api)
+}
+
+async fn health(State(api): State<Api>) -> ApiResult<Json<Health>> {
+    let directory_revision = api
+        .store
+        .transaction(|db, _| Ok(directory::revision(db)?))
+        .await?;
+    Ok(Json(Health {
+        ok: true,
+        directory_revision,
+        relay_urls: api.public.relay_urls.clone(),
+    }))
+}
+
+async fn invite(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Json(request): Json<InviteRequest>,
+) -> ApiResult<Json<Invite>> {
+    let admin = TokenHash::new(bearer(&headers)?);
+    Ok(Json(api.invite(Some(admin), request).await?))
+}
+
+async fn host_join(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Json(request): Json<HostJoinRequest>,
+) -> ApiResult<Json<HostJoined>> {
+    Ok(Json(api.join_host(bearer(&headers)?, request).await?))
+}
+
+async fn device_join(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Json(request): Json<DeviceJoinRequest>,
+) -> ApiResult<Json<DeviceJoined>> {
+    let invite = bearer(&headers)?;
+    let device_token = Enrollment::Device
+        .token(&request.peer_id, invite, &request.proof)
+        .map_err(|_| Error::Unauthorized)?;
+    let member = TokenHash::new(&device_token);
+    let invite = TokenHash::new(invite);
+    let public = api.public;
+    let directory = api
+        .store
+        .transaction(move |db, now| {
+            directory::join_device(db, request, invite, member, now)?;
+            directory::snapshot(db, None, now, public.relay_auth_token.clone())
+        })
+        .await?;
+    Ok(Json(DeviceJoined {
+        device_token,
+        directory,
+    }))
+}
+
+async fn heartbeat(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Json(request): Json<HeartbeatRequest>,
+) -> ApiResult<Json<Heartbeat>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    for route in &request.relay_urls {
+        route
+            .validate()
+            .map_err(|_| Error::Invalid("invalid Host relay route"))?;
+    }
+    Ok(Json(
+        api.store
+            .transaction(move |db, now| directory::heartbeat(db, token, request, now))
+            .await?,
+    ))
+}
+
+async fn directory(State(api): State<Api>, headers: HeaderMap) -> ApiResult<Json<Directory>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    let public = api.public;
+    Ok(Json(
+        api.store
+            .transaction(move |db, now| {
+                directory::snapshot(db, Some(token), now, public.relay_auth_token.clone())
+            })
+            .await?,
+    ))
+}
+
+async fn revoke(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Json(request): Json<RevokeRequest>,
+) -> ApiResult<Json<Revoked>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    Ok(Json(
+        api.store
+            .transaction(move |db, now| directory::revoke(db, token, request, now))
+            .await?,
+    ))
+}
+
+async fn notify(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Json(notification): Json<Notification>,
+) -> ApiResult<StatusCode> {
+    let token = TokenHash::new(bearer(&headers)?);
+    api.store
+        .transaction(move |db, _| directory::require_host(db, token))
+        .await?;
+    if let Some(queue) = api.notifications
+        && let Err(error) = queue.try_send(notification)
+    {
+        tracing::warn!(
+            full = matches!(error, mpsc::error::TrySendError::Full(_)),
+            "Maka Server notification queue unavailable"
+        );
+    }
+    Ok(StatusCode::ACCEPTED)
+}
+
+impl Api {
+    pub(super) async fn invite(
+        &self,
+        admin: Option<TokenHash>,
+        request: InviteRequest,
+    ) -> ApiResult<Invite> {
+        let (role, max_uses) = (request.role, request.max_uses);
+        let (token, expires_at_ms) = self
+            .store
+            .transaction(move |db, now| directory::invite(db, admin, request, now))
+            .await?;
+        Ok(Invite {
+            server_url: self.public.server_url.clone(),
+            cert_sha256: self.public.cert_sha256.clone(),
+            token,
+            role,
+            expires_at_ms,
+            max_uses,
+        })
+    }
+
+    pub(super) async fn join_host(
+        &self,
+        invite: &str,
+        request: HostJoinRequest,
+    ) -> ApiResult<HostJoined> {
+        let host_token = Enrollment::Host(&request.root_id)
+            .token(&request.peer_id, invite, &request.proof)
+            .map_err(|_| Error::Unauthorized)?;
+        let member = TokenHash::new(&host_token);
+        let invite = TokenHash::new(invite);
+        let public = self.public.clone();
+        let directory = self
+            .store
+            .transaction(move |db, now| {
+                directory::join_host(db, request, invite, member, &public.relay_urls, now)?;
+                directory::snapshot(db, None, now, public.relay_auth_token.clone())
+            })
+            .await?;
+        Ok(HostJoined {
+            host_token,
+            directory,
+            relay_urls: self.public.relay_urls.clone(),
+        })
+    }
+}
+
+pub(super) struct Webhook {
+    client: reqwest::Client,
+    url: reqwest::Url,
+}
+
+impl Webhook {
+    pub(super) fn new(url: reqwest::Url) -> Result<Self> {
+        if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+            return Err("notification webhook must be an HTTP(S) URL".into());
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        Ok(Self { client, url })
+    }
+
+    pub(super) async fn serve(self, mut queue: mpsc::Receiver<Notification>) {
+        while let Some(notification) = queue.recv().await {
+            let outcome = self
+                .client
+                .post(self.url.clone())
+                .json(&notification)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status);
+            match outcome {
+                Ok(response) if response.status().is_success() => {}
+                Ok(response) => {
+                    tracing::warn!(status = %response.status(), "Maka Server webhook rejected notification")
+                }
+                Err(error) => {
+                    tracing::warn!(error = %error.without_url(), "Maka Server webhook delivery failed")
+                }
+            }
+        }
+    }
+}

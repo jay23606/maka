@@ -17,9 +17,10 @@
  * under the License.
  */
 
-mod remote_access;
+pub(super) mod remote_access;
 
 use clap::Args;
+use maka_event_log::root::{ROOT_MARKER, RootNamespaces, RootOwner};
 use maka_host_runtime::{
     HostError,
     application::host::{Host, LifecycleMode, Options, websocket::WebSocketListener},
@@ -116,7 +117,21 @@ pub(super) async fn run(
     expected_root: Option<&str>,
     remote: Option<Remote>,
 ) -> Result<(), maka_host_runtime::HostError> {
-    use maka_event_log::root::{ROOT_MARKER, RootNamespaces, RootOwner};
+    let cancellation = CancellationToken::new();
+    let _signals = super::signals::watch(cancellation.clone())?;
+    let owner = open_owner(path, expected_root).await?;
+    if expected_root.is_none() {
+        let logs = maka_host_runtime::logs::Source::from_owner(&owner)?;
+        eprintln!("Host diagnostics: {}", logs.path().display());
+        crate::logging::capture(logs.open_capture()?)?;
+    }
+    run_owned(owner, websocket, expected_root, remote, cancellation).await
+}
+
+pub(super) async fn open_owner(
+    path: &Path,
+    expected_root: Option<&str>,
+) -> Result<RootOwner, HostError> {
     let namespaces = RootNamespaces::for_current_account()?;
     let owner = if path.join(ROOT_MARKER).exists() {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -148,11 +163,32 @@ pub(super) async fn run(
     if expected_root.is_some_and(|expected| expected != owner.root_id()) {
         return Err("service State Root identity changed".into());
     }
-    if expected_root.is_none() {
-        let logs = maka_host_runtime::logs::Source::from_owner(&owner)?;
-        eprintln!("Host diagnostics: {}", logs.path().display());
-        crate::logging::capture(logs.open_capture()?)?;
-    }
+    Ok(owner)
+}
+
+pub(super) async fn run_owned(
+    owner: RootOwner,
+    websocket: Option<SocketAddr>,
+    expected_root: Option<&str>,
+    remote: Option<Remote>,
+    cancellation: CancellationToken,
+) -> Result<(), HostError> {
+    let remote = match crate::server::Membership::load(owner.canonical_path().to_owned()).await {
+        Ok(None) => remote.map_or(
+            Routing::Background(BackgroundRouting::Saved),
+            Routing::Override,
+        ),
+        Ok(Some(membership)) => {
+            if remote.is_some() {
+                return Err("this State Root uses Maka Server relay settings; omit --relay".into());
+            }
+            Routing::Background(BackgroundRouting::Joined(membership))
+        }
+        Err(error) => {
+            log::warn!("could not read Maka Server membership: {error}");
+            Routing::Background(BackgroundRouting::InvalidMembership)
+        }
+    };
     let deployment = crate::deployment::admit(&owner, crate::deployment::Mode::Supervised).await?;
     if expected_root.is_some() && deployment.is_none() {
         return Err("service State Root must have a supervised deployment".into());
@@ -183,77 +219,97 @@ pub(super) async fn run(
         None,
     )
     .await?;
-    serve_product(host, websocket, remote).await
+    serve_product(host, websocket, remote, cancellation).await
 }
+enum Routing {
+    Override(Remote),
+    Background(BackgroundRouting),
+}
+
+enum BackgroundRouting {
+    Saved,
+    Joined(crate::server::Membership),
+    InvalidMembership,
+}
+
 async fn serve_product(
     mut product: crate::application::ProductHost,
     websocket: Option<WebSocketListener>,
-    remote: Option<Remote>,
+    routing: Routing,
+    cancellation: CancellationToken,
 ) -> Result<(), HostError> {
     let result = async {
         let host = &product.host;
         let endpoint = super::endpoint::LocalEndpoint::bind()?;
-        let cancellation = CancellationToken::new();
-        let _signals = super::signals::watch(cancellation.clone())?;
         let mut ready = json!({"kind":"ready","rootId":host.root_id(),"hostEpoch":host.epoch(),"socketPath":endpoint.path});
         let websocket_addr = websocket.as_ref().map(WebSocketListener::local_addr).transpose()?;
         if let Some(address) = websocket_addr {
             ready["websocketUrl"] = format!("ws://{address}/runtime-host").into();
         }
-        let remote = if let Some(remote) = remote {
-            host.remote_access_reset(true, true);
-            let pairing_output = pairing_notices(remote.pairing_output)?;
-            let transport = HostPeerTransport::bind(host, &remote.relays, remote.relay_only).await.map_err(|_| "could not start relay transport; check relay configuration and local networking")?;
-            let registered = tokio::select! {
-                () = cancellation.cancelled() => None,
-                result = tokio::time::timeout(std::time::Duration::from_secs(30), transport.wait_for_relay()) => {
-                    Some(result.unwrap_or_else(|_| Err("timed out waiting for a relay connection".into())))
-                },
-            };
-            let relays = match registered {
-                Some(Ok(relays)) => relays,
-                Some(Err(error)) => {
-                    transport.close().await;
-                    return Err(error);
+        enum ReadyRouting {
+            Override(HostPeerTransport, std::sync::mpsc::SyncSender<String>),
+            Background(BackgroundRouting),
+        }
+        let routing = match routing {
+            Routing::Override(remote) => {
+                host.remote_access_reset(true, true);
+                let pairing_output = pairing_notices(remote.pairing_output)?;
+                let transport = HostPeerTransport::bind(host, &remote.relays, remote.relay_only).await.map_err(|_| "could not start relay transport; check relay configuration and local networking")?;
+                let registered = tokio::select! {
+                    () = cancellation.cancelled() => None,
+                    result = tokio::time::timeout(std::time::Duration::from_secs(30), transport.wait_for_relay()) => {
+                        Some(result.unwrap_or_else(|_| Err("timed out waiting for a relay connection".into())))
+                    },
+                };
+                let relays = match registered {
+                    Some(Ok(relays)) => relays,
+                    Some(Err(error)) => {
+                        transport.close().await;
+                        return Err(error);
+                    }
+                    None => {
+                        transport.close().await;
+                        return Ok(());
+                    }
+                };
+                ready["peerId"] = host.device_identity().public_key().to_string().into();
+                ready["relays"] = serde_json::to_value(relays)?;
+                ReadyRouting::Override(transport, pairing_output)
+            }
+            Routing::Background(routing) => {
+                if matches!(routing, BackgroundRouting::Joined(_)) {
+                    ready["peerId"] = host.device_identity().public_key().to_string().into();
                 }
-                None => {
-                    transport.close().await;
-                    return Ok(());
-                }
-            };
-            ready["peerId"] = host.device_identity().public_key().to_string().into();
-            ready["relays"] = serde_json::to_value(relays)?;
-            Some((transport, pairing_output))
-        } else {
-            None
+                ReadyRouting::Background(routing)
+            }
         };
-
         let registration = host.publish_registration(&endpoint.path, websocket_addr)?;
         println!("{ready}");
-        let result = if let Some((transport, pairing_output)) = remote {
-            let (sender, ingress) = HostPeerTransport::ingress();
-            let serve = host.serve_with_peers(endpoint.listener, websocket, Some(ingress), cancellation.clone());
-            let peers = transport.serve(sender, cancellation.clone(), move |peer, sas| {
-                let event = json!({"kind":"peerSas","peerId":peer.as_str(),"sas":sas});
-                // Advisory, local-only output must not backpressure peer admission.
-                let _ = pairing_output.try_send(format!("{event}\n"));
-            });
-            let peers = async {
-                peers.await.map_err(|_| -> HostError { "relay transport stopped unexpectedly".into() })
-            };
-            tokio::pin!(serve, peers);
-            tokio::select! {
-                result = &mut serve => {
-                    cancellation.cancel();
-                    result.map_err(HostError::from).and(peers.await)
-                }
-                result = &mut peers => {
-                    cancellation.cancel();
-                    result.and(serve.await.map_err(Into::into))
+        let result = match routing {
+            ReadyRouting::Override(transport, pairing_output) => {
+                let (sender, ingress) = HostPeerTransport::ingress();
+                let serve = host.serve_with_peers(endpoint.listener, websocket, Some(ingress), cancellation.clone());
+                let peers = transport.serve(sender, cancellation.clone(), move |peer, sas| {
+                    let event = json!({"kind":"peerSas","peerId":peer.as_str(),"sas":sas});
+                    // Advisory, local-only output must not backpressure peer admission.
+                    let _ = pairing_output.try_send(format!("{event}\n"));
+                });
+                let peers = async {
+                    peers.await.map_err(|_| -> HostError { "relay transport stopped unexpectedly".into() })
+                };
+                tokio::pin!(serve, peers);
+                tokio::select! {
+                    result = &mut serve => {
+                        cancellation.cancel();
+                        result.map_err(HostError::from).and(peers.await)
+                    }
+                    result = &mut peers => {
+                        cancellation.cancel();
+                        result.and(serve.await.map_err(Into::into))
+                    }
                 }
             }
-        } else {
-            listen(endpoint, websocket, host.clone(), cancellation).await
+            ReadyRouting::Background(routing) => listen_with_routing(endpoint, websocket, host.clone(), cancellation, routing).await
         };
         result.and(registration.remove().map_err(Into::into))
     }.await;
@@ -287,6 +343,23 @@ pub(super) async fn listen(
     host: Arc<Host>,
     cancellation: CancellationToken,
 ) -> Result<(), HostError> {
+    listen_with_routing(
+        endpoint,
+        websocket,
+        host,
+        cancellation,
+        BackgroundRouting::Saved,
+    )
+    .await
+}
+
+async fn listen_with_routing(
+    endpoint: super::endpoint::LocalEndpoint,
+    websocket: Option<WebSocketListener>,
+    host: Arc<Host>,
+    cancellation: CancellationToken,
+    routing: BackgroundRouting,
+) -> Result<(), HostError> {
     let (sender, ingress) = HostPeerTransport::ingress();
     let updates = host.remote_access_updates()?;
     let serving = host.serve_with_peers(
@@ -295,7 +368,29 @@ pub(super) async fn listen(
         Some(ingress),
         cancellation.clone(),
     );
-    let managing = remote_access::supervise(&host, sender, updates, cancellation.clone());
+    let managing = async {
+        match routing {
+            BackgroundRouting::Saved => {
+                remote_access::supervise(&host, sender, updates, cancellation.clone()).await
+            }
+            BackgroundRouting::Joined(membership) => {
+                remote_access::supervise_joined(
+                    &host,
+                    sender,
+                    updates,
+                    cancellation.clone(),
+                    membership,
+                )
+                .await;
+                Ok(())
+            }
+            BackgroundRouting::InvalidMembership => {
+                host.remote_access_error("could not read Maka Server membership".into());
+                remote_access::reject_managed_updates(updates, &cancellation).await;
+                Ok(())
+            }
+        }
+    };
     tokio::pin!(serving, managing);
     tokio::select! {
         result = &mut serving => {

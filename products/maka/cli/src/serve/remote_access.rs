@@ -162,7 +162,136 @@ async fn run(
     }
 }
 
-pub(super) async fn read_ca(path: PathBuf) -> Result<Vec<u8>, HostError> {
+pub(super) async fn supervise_joined(
+    host: &Arc<Host>,
+    ingress: mpsc::Sender<AuthenticatedPeerStream>,
+    updates: mpsc::Receiver<ApplyRemoteAccess>,
+    stop: CancellationToken,
+    membership: crate::server::Membership,
+) {
+    let setup = || -> Result<_, HostError> {
+        membership.verify_identity(
+            host.root_id(),
+            &host.device_identity().public_key().to_string(),
+        )?;
+        let client = membership.client()?;
+        let relays = membership.relays()?;
+        Ok((client, relays))
+    };
+    let (client, relays) = match setup() {
+        Ok(config) => config,
+        Err(error) => {
+            host.remote_access_error(error.to_string());
+            log::warn!("could not configure Maka Server membership: {error}");
+            reject_managed_updates(updates, &stop).await;
+            return;
+        }
+    };
+    host.remote_access_reset(true, true);
+    let peers = async {
+        let transport = tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            result = HostPeerTransport::bind(host, &relays, false) => result,
+        };
+        let result = match transport {
+            Ok(transport) => {
+                transport
+                    .require_existing_grant()
+                    .serve(ingress, stop.clone(), |_, _| {})
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            host.remote_access_error("could not run the Maka Server peer transport".into());
+            log::warn!("Maka Server peer transport stopped: {error}");
+        }
+    };
+    tokio::join!(
+        peers,
+        sync_directory(host, client, membership, &stop),
+        reject_managed_updates(updates, &stop),
+    );
+    host.remote_access_reset(false, false);
+}
+
+pub(super) async fn reject_managed_updates(
+    mut updates: mpsc::Receiver<ApplyRemoteAccess>,
+    stop: &CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            update = updates.recv() => {
+                let Some(update) = update else { return };
+                let _ = update.reply.send(Err("relay settings are managed by Maka Server enrollment".into()));
+            }
+        }
+    }
+}
+
+async fn sync_directory(
+    host: &Arc<Host>,
+    client: maka_remote_transport::maka_server::MakaServerClient,
+    membership: crate::server::Membership,
+    stop: &CancellationToken,
+) {
+    use maka_host_runtime::application::host::PeerId;
+    use maka_remote_transport::maka_server::HeartbeatRequest;
+
+    const HEARTBEAT: Duration = Duration::from_secs(5);
+    const BACKOFF_LIMIT: Duration = Duration::from_secs(30);
+
+    let mut request = HeartbeatRequest {
+        relay_urls: membership.relay_urls,
+        capabilities: vec!["native-peer".into()],
+        since_revision: None,
+    };
+    let mut scope = host.peer_access_scope();
+    let mut delay = HEARTBEAT;
+    loop {
+        let current_scope = host.peer_access_scope();
+        if scope != current_scope {
+            scope = current_scope;
+            request.since_revision = None;
+        }
+        let sync = async {
+            let update = client.heartbeat(&membership.host_token, &request).await?;
+            for peer in update.revoked_peers {
+                host.revoke_peer_access(PeerId::new(peer.as_str().to_owned())?)
+                    .await?;
+            }
+            for device in update.authorized_devices {
+                host.grant_peer_access(PeerId::new(device.peer_id.as_str().to_owned())?)
+                    .await?;
+            }
+            Ok::<_, HostError>(update.directory_revision)
+        };
+        let result = tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            result = sync => result,
+        };
+        match result {
+            Ok(revision) => {
+                request.since_revision = Some(revision);
+                delay = HEARTBEAT;
+            }
+            Err(error) => {
+                log::warn!("Maka Server heartbeat or directory sync failed: {error}");
+                delay = (delay * 2).min(BACKOFF_LIMIT);
+            }
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+    }
+}
+
+pub(crate) async fn read_ca(path: PathBuf) -> Result<Vec<u8>, HostError> {
     tokio::task::spawn_blocking(move || read_ca_file(&path))
         .await
         .map_err(|_| "could not read relay CA certificate")?

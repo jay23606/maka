@@ -1,0 +1,365 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+mod api;
+mod client;
+mod directory;
+mod wire;
+
+pub use client::MakaServerClient;
+pub use wire::*;
+
+use crate::{
+    Result,
+    peer::validate_bearer,
+    server::{RelayServer, RelayTls},
+};
+use axum::Router;
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
+use maka_remote_pairing::{DeviceIdentity, RelayEndpoint};
+use serde::Serialize;
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpListener,
+    sync::mpsc,
+    task::JoinSet,
+};
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+pub struct MakaServerOptions {
+    pub state_dir: PathBuf,
+    pub relay_http: Option<SocketAddr>,
+    pub relay_https: Option<SocketAddr>,
+    pub quic: Option<SocketAddr>,
+    pub api_http: Option<SocketAddr>,
+    pub api_https: Option<SocketAddr>,
+    /// The public DNS name or IP (without a port) for HTTPS API and relay routes.
+    pub advertise_host: Option<String>,
+    pub credentials: Option<RelayTls>,
+    /// Publish a leaf pin for self-signed TLS on both the API and relay.
+    pub publish_pin: bool,
+    pub relay_auth_token: Option<String>,
+    pub admin_token: Option<String>,
+    pub notify_webhook: Option<Url>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerReady {
+    pub api_http_addr: Option<SocketAddr>,
+    pub api_https_addr: Option<SocketAddr>,
+    pub relay_http_addr: Option<SocketAddr>,
+    pub relay_https_addr: Option<SocketAddr>,
+    pub quic_addr: Option<SocketAddr>,
+    pub cert_sha256: Option<String>,
+    pub server_url: String,
+    pub relay_urls: Vec<RelayEndpoint>,
+    /// The generated admin credential, delivered once for a new state directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin_token: Option<String>,
+}
+
+pub struct MakaServer {
+    relay: RelayServer,
+    api: api::Api,
+    tasks: JoinSet<Result<()>>,
+    stop: CancellationToken,
+}
+
+impl MakaServer {
+    pub async fn bind(options: MakaServerOptions) -> Result<(Self, ServerReady)> {
+        if options
+            .api_http
+            .is_some_and(|addr| !addr.ip().is_loopback())
+        {
+            return Err(
+                "the HTTP API must bind to loopback; use --api-https for remote access".into(),
+            );
+        }
+        if options.quic.is_some() && options.relay_https.is_none() {
+            return Err("Maka Server QUIC address discovery requires relay HTTPS".into());
+        }
+        if let Some(token) = options.admin_token.as_deref() {
+            validate_bearer(token)?;
+        }
+        if options.relay_auth_token.is_some() && options.relay_https.is_none() {
+            return Err("relay Bearer authentication requires relay HTTPS".into());
+        }
+        let relay_bind = options
+            .relay_https
+            .or(options.relay_http)
+            .ok_or("Maka Server requires an HTTP or HTTPS relay listener")?;
+        if relay_bind.ip().is_unspecified() && options.advertise_host.is_none() {
+            return Err("a wildcard relay listener requires --advertise-host".into());
+        }
+        if options.api_http.is_none() && options.api_https.is_none() {
+            return Err("Maka Server requires an HTTP or HTTPS API listener".into());
+        }
+        let tls = options.credentials.as_ref();
+        let tls_used =
+            options.api_https.is_some() || options.relay_https.is_some() || options.quic.is_some();
+        if tls_used != tls.is_some() {
+            return Err(
+                "TLS credentials are required exactly when HTTPS or QUIC is enabled".into(),
+            );
+        }
+        let api_tls = if options.api_https.is_some() {
+            let mut config = tls
+                .expect("validated TLS")
+                .config(&[&rustls::version::TLS13, &rustls::version::TLS12])?;
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            Some(TlsAcceptor::from(Arc::new(config)))
+        } else {
+            None
+        };
+
+        let http = bind(options.api_http).await?;
+        let https = bind(options.api_https).await?;
+        let api_http_addr = local_addr(&http)?;
+        let api_https_addr = local_addr(&https)?;
+        let api_addr = api_https_addr
+            .or(api_http_addr)
+            .expect("validated API listener");
+        let api_advertise = options
+            .advertise_host
+            .as_deref()
+            .filter(|_| api_https_addr.is_some());
+        let api_url = url_at(api_addr, api_advertise, api_https_addr.is_some())?;
+        let server_url = client::origin(api_url.as_str())?.to_string();
+        let cert_sha256 = tls.map(|tls| hex::encode(tls.cert_sha256()));
+        let pin = cert_sha256.as_ref().filter(|_| options.publish_pin);
+        let webhook = options.notify_webhook.map(api::Webhook::new).transpose()?;
+
+        let make_route = |addr, quic_addr: Option<SocketAddr>| -> Result<RelayEndpoint> {
+            let https = options.relay_https.is_some();
+            let route = RelayEndpoint {
+                url: url_at(addr, options.advertise_host.as_deref(), https)?.to_string(),
+                quic_port: quic_addr.map(|addr| addr.port()),
+                cert_sha256: pin.filter(|_| https).cloned(),
+            };
+            route.validate()?;
+            Ok(route)
+        };
+
+        let relay = RelayServer::bind(
+            options.relay_http,
+            options.relay_https,
+            options.quic,
+            tls.filter(|_| options.relay_https.is_some()),
+            options.relay_auth_token.as_deref(),
+        )
+        .await?;
+
+        let initialized = async {
+            let addr = relay
+                .https_addr()
+                .or(relay.http_addr())
+                .expect("bound relay listener");
+            let relay_urls = vec![make_route(addr, relay.quic_addr())?];
+            let state_dir = tokio::task::spawn_blocking(move || {
+                maka_event_log::root::prepare_directory(&options.state_dir)
+            })
+            .await??;
+            let (store, admin_token) =
+                directory::Store::open(&state_dir, options.admin_token).await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((relay_urls, store, admin_token))
+        }
+        .await;
+        let (relay_urls, store, admin_token) = match initialized {
+            Ok(initialized) => initialized,
+            Err(error) => {
+                if let Err(shutdown) = relay.shutdown().await {
+                    tracing::warn!(error = %shutdown, "could not shut down relay after startup failure");
+                }
+                return Err(error);
+            }
+        };
+        let ready = ServerReady {
+            api_http_addr,
+            api_https_addr,
+            relay_http_addr: relay.http_addr(),
+            relay_https_addr: relay.https_addr(),
+            quic_addr: relay.quic_addr(),
+            cert_sha256: cert_sha256.clone(),
+            server_url: server_url.clone(),
+            relay_urls: relay_urls.clone(),
+            admin_token,
+        };
+        let mut tasks = JoinSet::new();
+        let stop = CancellationToken::new();
+        let notifications = webhook.map(|webhook| {
+            let (send, receive) = mpsc::channel(32);
+            let stop = stop.clone();
+            tasks.spawn(async move {
+                let _ = stop.run_until_cancelled(webhook.serve(receive)).await;
+                Ok(())
+            });
+            send
+        });
+        let api = api::Api {
+            store,
+            notifications,
+            public: Arc::new(api::Public {
+                server_url,
+                cert_sha256: pin.filter(|_| api_https_addr.is_some()).cloned(),
+                relay_urls,
+                relay_auth_token: options.relay_auth_token,
+            }),
+        };
+        let router = api::router(api.clone());
+        if let Some(listener) = http {
+            tasks.spawn(serve(listener, None, router.clone(), stop.clone()));
+        }
+        if let Some(listener) = https {
+            tasks.spawn(serve(listener, api_tls, router, stop.clone()));
+        }
+        Ok((
+            Self {
+                relay,
+                api,
+                tasks,
+                stop,
+            },
+            ready,
+        ))
+    }
+
+    /// Bootstrap the optional co-located Host from the process that owns the server.
+    pub async fn join_local_host(
+        &self,
+        identity: &DeviceIdentity,
+        root_id: RootId,
+        name: String,
+    ) -> Result<HostJoined> {
+        let invite = self
+            .api
+            .invite(
+                None,
+                InviteRequest {
+                    role: InviteRole::Host,
+                    label: None,
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: false,
+                },
+            )
+            .await?;
+        let request = client::host_join_request(&invite.token, identity, root_id, name)?;
+        Ok(self.api.join_host(&invite.token, request).await?)
+    }
+
+    pub async fn join(&mut self) -> Result<()> {
+        tokio::select! {
+            result = self.relay.join() => result,
+            Some(result) = self.tasks.join_next() => result?,
+        }
+    }
+
+    pub async fn shutdown(mut self) -> Result<()> {
+        self.stop.cancel();
+        let mut result = Ok(());
+        while let Some(task) = self.tasks.join_next().await {
+            result = result.and(task.map_err(Into::into).and_then(|result| result));
+        }
+        self.api.store.drain().await;
+        result.and(self.relay.shutdown().await)
+    }
+}
+
+async fn bind(address: Option<SocketAddr>) -> Result<Option<TcpListener>> {
+    match address {
+        Some(address) => Ok(Some(TcpListener::bind(address).await?)),
+        None => Ok(None),
+    }
+}
+
+fn local_addr(listener: &Option<TcpListener>) -> std::io::Result<Option<SocketAddr>> {
+    listener.as_ref().map(TcpListener::local_addr).transpose()
+}
+
+fn url_at(address: SocketAddr, advertise_host: Option<&str>, https: bool) -> Result<Url> {
+    let scheme = if https { "https" } else { "http" };
+    let mut url = Url::parse(&format!("{scheme}://{address}/"))?;
+    if let Some(host) = advertise_host {
+        url.set_host(Some(host))?;
+    }
+    if url.host().is_none() || (advertise_host.is_none() && address.ip().is_unspecified()) {
+        return Err("a wildcard listener requires a public hostname or IP".into());
+    }
+    Ok(url)
+}
+
+async fn serve(
+    listener: TcpListener,
+    tls: Option<TlsAcceptor>,
+    router: Router,
+    stop: CancellationToken,
+) -> Result<()> {
+    let mut connections = JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            () = stop.cancelled() => break Ok(()),
+            Some(result) = connections.join_next() => {
+                if let Err(error) = result {
+                    break Err(error.into());
+                }
+            }
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => break Err(error.into()),
+                };
+                let router = router.clone();
+                let tls = tls.clone();
+                connections.spawn(async move {
+                    if let Some(tls) = tls {
+                        match tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await {
+                            Ok(Ok(stream)) => serve_http(stream, router).await,
+                            Ok(Err(error)) => tracing::debug!(%error, "Maka Server API TLS handshake failed"),
+                            Err(error) => tracing::debug!(%error, "Maka Server API TLS handshake timed out"),
+                        }
+                    } else {
+                        serve_http(stream, router).await;
+                    }
+                });
+            }
+        }
+    };
+    connections.shutdown().await;
+    result
+}
+
+async fn serve_http(stream: impl AsyncRead + AsyncWrite + Unpin, router: Router) {
+    let service = TowerToHyperService::new(router);
+    if let Err(error) = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(10))
+        .serve_connection(TokioIo::new(stream), service)
+        .await
+    {
+        tracing::debug!(%error, "Maka Server API connection closed");
+    }
+}

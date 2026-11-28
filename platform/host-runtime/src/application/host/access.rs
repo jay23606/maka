@@ -152,6 +152,11 @@ impl Host {
         }
     }
 
+    /// Directory sync re-applies grants when the Host publication changes.
+    pub fn peer_access_scope(&self) -> String {
+        self.access_grant.lock().unwrap().clone()
+    }
+
     /// Trusted embedding only; grants this peer the current Host publication.
     pub async fn grant_peer_access(&self, peer_id: PeerId) -> Result<()> {
         let _gate = self.access_gate.lock().await;
