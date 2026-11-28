@@ -20,7 +20,7 @@
 //! Lightweight Maka Host protocol client. QUIC streams and binary WebSocket
 //! channels carry the same length-prefixed Host frames.
 
-use crate::link::Link;
+use crate::{RootId, link::Link};
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
 use maka_remote_pairing::HostPlatform;
@@ -65,6 +65,18 @@ pub enum RemoteClientError {
     Pairing(#[from] maka_remote_pairing::PairingError),
     #[error("Host Root ID mismatch: expected '{expected}', Host advertised '{actual}'")]
     RootIdMismatch { expected: String, actual: String },
+    #[error("unknown Root '{0}'")]
+    UnknownRoot(RootId),
+    #[error("operation '{0}' already identifies a different request")]
+    OperationConflict(Uuid),
+    #[error("operation '{0}' has a different Host reference")]
+    OperationReferenceChanged(Uuid),
+    #[error("unknown operation '{op_id}' for Root '{root_id}'")]
+    UnknownOperation { root_id: RootId, op_id: Uuid },
+    #[error("pending operation journal: {0}")]
+    Journal(#[from] rusqlite::Error),
+    #[error("pending operation journal task failed: {0}")]
+    JournalTask(#[from] tokio::task::JoinError),
     #[error("Host protocol violation: {0}")]
     Protocol(String),
     #[error("Host rejected call or control request: {0}")]
@@ -553,6 +565,7 @@ impl RemoteCallHandle {
         method: &str,
         input: Value,
         attachments: &Attachments,
+        request: Uuid,
     ) -> Result<BufReader<BoxedStream>, RemoteClientError> {
         let Some(ep) = self.endpoints.get(endpoint) else {
             return Err(RemoteClientError::UnknownEndpoint(endpoint.to_owned()));
@@ -596,7 +609,7 @@ impl RemoteCallHandle {
                 deployment: self.source.clone(),
                 consumer: consumer.clone(),
                 mount: self.session,
-                request: Uuid::new_v4(),
+                request,
             },
             method: method.to_owned(),
             input,
@@ -662,7 +675,7 @@ impl RemoteCallHandle {
         input: Value,
     ) -> Result<Value, RemoteClientError> {
         let mut reader = self
-            .open_call_channel(endpoint, method, input, &Attachments::new())
+            .open_call_channel(endpoint, method, input, &Attachments::new(), Uuid::new_v4())
             .await?;
         loop {
             match read_frame::<_, WireReply>(&mut reader).await? {
@@ -724,8 +737,22 @@ impl RemoteCallHandle {
         attachments: Attachments,
         on_progress: impl FnMut(Value) -> F,
     ) -> Result<Value, RemoteClientError> {
+        self.prepare_mutation(endpoint, method, input, attachments, Uuid::new_v4())
+            .await?
+            .confirm(on_progress)
+            .await
+    }
+
+    pub(crate) async fn prepare_mutation(
+        &self,
+        endpoint: &str,
+        method: &str,
+        input: Value,
+        attachments: Attachments,
+        request: Uuid,
+    ) -> Result<PreparedRemoteMutation, RemoteClientError> {
         let mut reader = self
-            .open_call_channel(endpoint, method, input, &attachments)
+            .open_call_channel(endpoint, method, input, &attachments, request)
             .await?;
         drop(attachments);
         let reference = match read_frame::<_, WireReply>(&mut reader).await? {
@@ -745,7 +772,12 @@ impl RemoteCallHandle {
             }
         };
 
-        confirm_mutation(&mut reader, endpoint, method, reference, on_progress).await
+        Ok(PreparedRemoteMutation {
+            reader,
+            endpoint: endpoint.to_owned(),
+            method: method.to_owned(),
+            reference,
+        })
     }
 
     /// Open a demand-driven streaming subscription on an admitted Host endpoint
@@ -757,7 +789,7 @@ impl RemoteCallHandle {
         input: Value,
     ) -> Result<RemoteSubscription, RemoteClientError> {
         let mut reader = self
-            .open_call_channel(endpoint, method, input, &Attachments::new())
+            .open_call_channel(endpoint, method, input, &Attachments::new(), Uuid::new_v4())
             .await?;
         match read_frame::<_, WireReply>(&mut reader).await? {
             WireReply::Subscribed => {}
@@ -778,6 +810,29 @@ impl RemoteCallHandle {
         Ok(RemoteSubscription {
             channel: Some(reader),
         })
+    }
+}
+
+pub(crate) struct PreparedRemoteMutation {
+    reader: BufReader<BoxedStream>,
+    endpoint: String,
+    method: String,
+    pub(crate) reference: Value,
+}
+
+impl PreparedRemoteMutation {
+    pub(crate) async fn confirm<F: Future<Output = ()>>(
+        mut self,
+        on_progress: impl FnMut(Value) -> F,
+    ) -> Result<Value, RemoteClientError> {
+        confirm_mutation(
+            &mut self.reader,
+            &self.endpoint,
+            &self.method,
+            self.reference,
+            on_progress,
+        )
+        .await
     }
 }
 
@@ -831,6 +886,13 @@ async fn confirm_mutation<S: AsyncRead + AsyncWrite + Unpin, F: Future<Output = 
         }
         _ => unreachable!("only terminal replies exit the mutation wait"),
     };
+    mutation_reply_result(reply, cleanup)
+}
+
+pub(crate) fn mutation_reply_result(
+    reply: Value,
+    cleanup: Result<(), String>,
+) -> Result<Value, RemoteClientError> {
     let receipt = &reply["receipt"];
     let unknown = match receipt["kind"].as_str() {
         Some("unknown" | "unavailable" | "not_recorded") => Some(receipt),
