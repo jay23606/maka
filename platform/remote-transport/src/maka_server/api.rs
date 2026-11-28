@@ -36,6 +36,8 @@ use maka_remote_pairing::RelayEndpoint;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 
+mod mirror;
+
 #[derive(Clone)]
 pub(super) struct Api {
     pub(super) store: Store,
@@ -85,11 +87,12 @@ impl IntoResponse for Error {
         let status = match &self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::NotFound => StatusCode::NOT_FOUND,
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(error) => {
-                tracing::error!(%error, "Maka Server directory operation failed");
+                tracing::error!(%error, "Maka Server operation failed");
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };
@@ -119,8 +122,18 @@ pub(super) fn router(api: Api) -> Router {
         .route("/api/v1/directory", get(directory))
         .route("/api/v1/devices/revoke", post(revoke))
         .route("/api/v1/notify", post(notify))
+        .route("/api/v1/hosts/offline", post(offline))
         .layer(DefaultBodyLimit::max(64 * 1024))
+        .merge(mirror::router())
         .with_state(api)
+}
+
+async fn offline(State(api): State<Api>, headers: HeaderMap) -> ApiResult<StatusCode> {
+    let token = TokenHash::new(bearer(&headers)?);
+    api.store
+        .transaction(move |db, _| directory::offline(db, token))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn health(State(api): State<Api>) -> ApiResult<Json<Health>> {

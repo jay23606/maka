@@ -163,12 +163,14 @@ async fn run(
 }
 
 pub(super) async fn supervise_joined(
-    host: &Arc<Host>,
+    product: &crate::application::ProductHost,
+    socket: &Path,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     updates: mpsc::Receiver<ApplyRemoteAccess>,
     stop: CancellationToken,
     membership: crate::server::Membership,
 ) {
+    let host = &product.host;
     let setup = membership
         .verify_identity(
             host.root_id(),
@@ -179,7 +181,8 @@ pub(super) async fn supervise_joined(
         Ok(client) => {
             host.remote_access_reset(true, true);
             tokio::join!(
-                sync_directory(host, client, membership, ingress, &stop),
+                sync_directory(host, &client, membership.clone(), ingress, &stop),
+                super::mirror_sync::run(product, socket, &client, &membership, &stop),
                 reject_managed_updates(updates, &stop),
             );
         }
@@ -210,7 +213,7 @@ pub(super) async fn reject_managed_updates(
 
 async fn sync_directory(
     host: &Arc<Host>,
-    client: maka_remote_transport::maka_server::MakaServerClient,
+    client: &maka_remote_transport::maka_server::MakaServerClient,
     mut membership: crate::server::Membership,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
@@ -235,11 +238,13 @@ async fn sync_directory(
             scope = current_scope;
             request.since_revision = None;
         }
-        let update = tokio::select! {
-            biased;
-            () = stop.cancelled() => break,
-            update = client.heartbeat(&membership.host_token, &request) => update,
-        };
+        if stop.is_cancelled() {
+            break;
+        }
+        let update = client.heartbeat(&membership.host_token, &request).await;
+        if stop.is_cancelled() {
+            break;
+        }
         let result = async {
             let update = update?;
             let authorized = update
@@ -308,6 +313,9 @@ async fn sync_directory(
         && let Err(error) = running.stop().await
     {
         log::warn!("Maka Server peer transport cleanup failed: {error}");
+    }
+    if let Err(error) = client.host_offline(&membership.host_token).await {
+        log::debug!("could not report Host offline to Maka Server: {error}");
     }
 }
 

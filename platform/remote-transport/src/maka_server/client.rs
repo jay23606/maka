@@ -23,6 +23,7 @@ use maka_remote_pairing::DeviceIdentity;
 use reqwest::{Client, Method, RequestBuilder, Response, Url, redirect::Policy};
 use serde::de::DeserializeOwned;
 use std::{collections::HashMap, time::Duration};
+use uuid::Uuid;
 
 pub struct MakaServerClient {
     origin: Url,
@@ -206,6 +207,109 @@ impl MakaServerClient {
         )
         .await?;
         Ok(())
+    }
+
+    pub async fn host_offline(&self, token: &str) -> Result<()> {
+        validate_bearer(token)?;
+        Self::send(
+            self.request(Method::POST, "/api/v1/hosts/offline")
+                .bearer_auth(token),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mirror_sync(&self, token: &str, cursor: Option<Uuid>) -> Result<MirrorSync> {
+        let cursor = cursor.map(|cursor| cursor.to_string());
+        Self::json(self.mirror_get(token, &["push"], [("cursor", cursor.as_deref())])?).await
+    }
+
+    pub async fn mirror_push(&self, token: &str, push: &MirrorPush) -> Result<MirrorPushed> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/mirror/push")
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(16))
+                .json(push),
+        )
+        .await
+    }
+
+    pub async fn mirror_projects(&self, token: &str) -> Result<MirrorProjects> {
+        Self::json(self.mirror_get(token, &["projects"], [])?).await
+    }
+
+    pub async fn mirror_sessions(
+        &self,
+        token: &str,
+        filter: &MirrorSessionFilter,
+    ) -> Result<MirrorSessions> {
+        let cursor = filter
+            .cursor
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let limit = filter.limit.map(|value| value.to_string());
+        Self::json(self.mirror_get(
+            token,
+            &["sessions"],
+            [
+                ("repo_identity", filter.repo_identity.as_deref()),
+                ("root_id", filter.root_id.as_ref().map(RootId::as_str)),
+                ("cursor", cursor.as_deref()),
+                ("limit", limit.as_deref()),
+            ],
+        )?)
+        .await
+    }
+
+    pub async fn mirror_transcript(
+        &self,
+        token: &str,
+        root: &RootId,
+        session: &str,
+    ) -> Result<MirrorTranscript> {
+        Self::json(
+            self.mirror_get(token, &["sessions", root.as_str(), session], [])?
+                .timeout(Duration::from_secs(60)),
+        )
+        .await
+    }
+
+    pub async fn mirror_search(
+        &self,
+        token: &str,
+        query: &str,
+        limit: Option<u32>,
+    ) -> Result<MirrorSearch> {
+        let limit = limit.map(|value| value.to_string());
+        Self::json(self.mirror_get(
+            token,
+            &["search"],
+            [("q", Some(query)), ("limit", limit.as_deref())],
+        )?)
+        .await
+    }
+
+    fn mirror_get<'a>(
+        &self,
+        token: &str,
+        path: &[&str],
+        params: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> Result<RequestBuilder> {
+        validate_bearer(token)?;
+        let mut url = self.origin.clone();
+        url.path_segments_mut()
+            .expect("validated origin")
+            .pop_if_empty()
+            .extend(["api", "v1", "mirror"])
+            .extend(path.iter().copied());
+        for (key, value) in params {
+            if let Some(value) = value {
+                url.query_pairs_mut().append_pair(key, value);
+            }
+        }
+        Ok(self.http.get(url).bearer_auth(token))
     }
 }
 

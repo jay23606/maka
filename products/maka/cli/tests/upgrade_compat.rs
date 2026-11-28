@@ -1932,7 +1932,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     let outcome = AssertUnwindSafe(async {
         let (mut client, _) = host.ready().await.expect("Host ready");
         if let Some((server, directory, fixture)) = maka_server {
-            maka_server_compat::verify_live(server, directory, fixture).await;
+            maka_server_compat::verify_live(server, directory, fixture, &manifest).await;
         }
 
 

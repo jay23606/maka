@@ -43,6 +43,8 @@ pub(crate) struct Membership {
     pub(crate) host_token: String,
     pub(crate) relay_urls: Vec<RelayEndpoint>,
     pub(crate) relay_auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) no_mirror: bool,
     trust: Trust,
 }
 
@@ -171,6 +173,7 @@ pub(super) async fn join(
     trust: TlsTrust,
     invite: &str,
     name: String,
+    no_mirror: bool,
 ) -> Result<Membership, HostError> {
     let (root_id, identity) = identity(&owner).await?;
     let peer_id = identity.public_key().to_string();
@@ -183,15 +186,35 @@ pub(super) async fn join(
     let joined = client
         .join_host(invite, &identity, root_id.clone(), name)
         .await?;
-    let (_, membership) = save(
-        owner,
+    let mut membership = membership(
         root_id,
         peer_id.try_into()?,
         client.server_url(),
         trust,
         joined,
-    )
-    .await?;
+    );
+    membership.no_mirror = no_mirror;
+    membership.persist(owner).await?;
+    if no_mirror {
+        let cursor = client
+            .mirror_sync(&membership.host_token, None)
+            .await?
+            .cursor;
+        let reply = client
+            .mirror_push(
+                &membership.host_token,
+                &maka_remote_transport::maka_server::MirrorPush::Disable {
+                    previous_cursor: cursor,
+                },
+            )
+            .await?;
+        if !matches!(
+            reply,
+            maka_remote_transport::maka_server::MirrorPushed::Disabled
+        ) {
+            return Err("Maka Server did not disable the Host mirror".into());
+        }
+    }
     Ok(membership)
 }
 
@@ -217,34 +240,26 @@ pub(super) async fn join_local(
             root_name(owner.canonical_path()),
         )
         .await?;
-    let (owner, _) = save(
-        owner,
-        root_id,
-        peer_id.try_into()?,
-        server_url,
-        trust,
-        joined,
-    )
-    .await?;
-    Ok(owner)
+    membership(root_id, peer_id.try_into()?, server_url, trust, joined)
+        .persist(owner)
+        .await
 }
 
-async fn save(
-    owner: RootOwner,
+fn membership(
     root_id: RootId,
     peer_id: PeerId,
     server_url: &str,
     trust: TlsTrust,
     joined: HostJoined,
-) -> Result<(RootOwner, Membership), HostError> {
-    let membership = Membership {
+) -> Membership {
+    Membership {
         root_id,
         peer_id,
         server_url: server_url.to_owned(),
         host_token: joined.host_token,
         relay_urls: joined.relay_urls,
         relay_auth_token: joined.directory.relay_auth_token,
+        no_mirror: false,
         trust: trust.into(),
-    };
-    Ok((membership.persist(owner).await?, membership))
+    }
 }

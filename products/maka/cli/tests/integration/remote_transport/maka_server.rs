@@ -17,6 +17,8 @@
  * under the License.
  */
 
+mod mirror;
+
 use super::{output, read_logs, spawn_ready, stop};
 use crate::{
     candidate::CandidateFixture,

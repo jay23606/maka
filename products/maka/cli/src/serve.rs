@@ -17,13 +17,14 @@
  * under the License.
  */
 
+mod mirror_sync;
 pub(super) mod remote_access;
 
 use clap::Args;
 use maka_event_log::root::{ROOT_MARKER, RootNamespaces, RootOwner};
 use maka_host_runtime::{
     HostError,
-    application::host::{Host, LifecycleMode, Options, websocket::WebSocketListener},
+    application::host::{LifecycleMode, Options, websocket::WebSocketListener},
 };
 use maka_remote_pairing::RelayEndpoint;
 use maka_remote_transport::{Relay, host::HostPeerTransport};
@@ -31,7 +32,6 @@ use serde_json::json;
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -322,7 +322,7 @@ async fn serve_product(
                     }
                 }
             }
-            ReadyRouting::Background(routing) => listen_with_routing(endpoint, websocket, host.clone(), cancellation, routing).await
+            ReadyRouting::Background(routing) => listen_with_routing(endpoint, websocket, &product, cancellation, routing).await
         };
         result.and(registration.remove().map_err(Into::into))
     }.await;
@@ -353,20 +353,21 @@ fn pairing_notices(
 pub(super) async fn listen(
     endpoint: super::endpoint::LocalEndpoint,
     websocket: Option<WebSocketListener>,
-    host: Arc<Host>,
+    product: &crate::application::ProductHost,
     cancellation: CancellationToken,
 ) -> Result<(), HostError> {
-    let routing = BackgroundRouting::load(host.root_owner().canonical_path()).await;
-    listen_with_routing(endpoint, websocket, host, cancellation, routing).await
+    let routing = BackgroundRouting::load(product.host.root_owner().canonical_path()).await;
+    listen_with_routing(endpoint, websocket, product, cancellation, routing).await
 }
 
 async fn listen_with_routing(
     endpoint: super::endpoint::LocalEndpoint,
     websocket: Option<WebSocketListener>,
-    host: Arc<Host>,
+    product: &crate::application::ProductHost,
     cancellation: CancellationToken,
     routing: BackgroundRouting,
 ) -> Result<(), HostError> {
+    let host = &product.host;
     let (sender, ingress) = HostPeerTransport::ingress();
     let updates = host.remote_access_updates()?;
     let serving = host.serve_with_peers(
@@ -378,11 +379,12 @@ async fn listen_with_routing(
     let managing = async {
         match routing {
             BackgroundRouting::Saved => {
-                remote_access::supervise(&host, sender, updates, cancellation.clone()).await
+                remote_access::supervise(host, sender, updates, cancellation.clone()).await
             }
             BackgroundRouting::Joined(membership) => {
                 remote_access::supervise_joined(
-                    &host,
+                    product,
+                    &endpoint.path,
                     sender,
                     updates,
                     cancellation.clone(),

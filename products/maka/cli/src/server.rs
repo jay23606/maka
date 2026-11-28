@@ -26,7 +26,8 @@ use maka_host_runtime::HostError;
 use maka_remote_transport::{
     TlsTrust,
     maka_server::{
-        InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerOptions, PeerId,
+        InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerOptions,
+        MirrorSessionCursor, MirrorSessionFilter, PeerId, RootId,
     },
     server::RelayTls,
 };
@@ -45,6 +46,25 @@ pub(super) enum ServerCommand {
     /// List or revoke enrolled devices.
     #[command(subcommand)]
     Devices(Devices),
+    /// List logical projects and their mirrored checkouts.
+    Projects(DirectoryArgs),
+    /// List mirrored conversations across Hosts.
+    Sessions(MirrorSessionsArgs),
+    /// Read a mirrored conversation, including when its Host is offline.
+    Transcript {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        root_id: String,
+        session_id: String,
+    },
+    /// Search mirrored conversation titles and text across Hosts.
+    Search {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        query: String,
+        #[arg(long)]
+        limit: Option<u32>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -149,6 +169,21 @@ pub(super) struct DirectoryArgs {
 }
 
 #[derive(Args)]
+pub(super) struct MirrorSessionsArgs {
+    #[command(flatten)]
+    connection: DirectoryArgs,
+    #[arg(long)]
+    repo_identity: Option<String>,
+    #[arg(long)]
+    root_id: Option<String>,
+    #[arg(long)]
+    limit: Option<u32>,
+    /// JSON nextCursor from a previous page.
+    #[arg(long)]
+    cursor: Option<String>,
+}
+
+#[derive(Args)]
 pub(super) struct HostJoin {
     server_url: String,
     #[arg(long)]
@@ -157,6 +192,9 @@ pub(super) struct HostJoin {
     root: crate::args::Root,
     #[arg(long)]
     name: Option<String>,
+    /// Keep this Host's projects and sessions out of the server mirror.
+    #[arg(long)]
+    no_mirror: bool,
     #[command(flatten)]
     trust: TrustArgs,
 }
@@ -242,6 +280,71 @@ impl ServerCommand {
                 println!(
                     "{}",
                     serde_json::to_string(&client.revoke(&args.token, peer_id).await?)?
+                );
+                Ok(())
+            }
+            Self::Projects(args) => {
+                let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
+                println!(
+                    "{}",
+                    serde_json::to_string(&client.mirror_projects(&args.token).await?)?
+                );
+                Ok(())
+            }
+            Self::Sessions(args) => {
+                let connection = args.connection;
+                let client =
+                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let filter = MirrorSessionFilter {
+                    repo_identity: args.repo_identity,
+                    root_id: args.root_id.map(RootId::try_from).transpose()?,
+                    limit: args.limit,
+                    cursor: args
+                        .cursor
+                        .as_deref()
+                        .map(serde_json::from_str::<MirrorSessionCursor>)
+                        .transpose()?,
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string(
+                        &client.mirror_sessions(&connection.token, &filter).await?
+                    )?
+                );
+                Ok(())
+            }
+            Self::Transcript {
+                connection,
+                root_id,
+                session_id,
+            } => {
+                let client =
+                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let root = RootId::try_from(root_id)?;
+                println!(
+                    "{}",
+                    serde_json::to_string(
+                        &client
+                            .mirror_transcript(&connection.token, &root, &session_id)
+                            .await?
+                    )?
+                );
+                Ok(())
+            }
+            Self::Search {
+                connection,
+                query,
+                limit,
+            } => {
+                let client =
+                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                println!(
+                    "{}",
+                    serde_json::to_string(
+                        &client
+                            .mirror_search(&connection.token, &query, limit)
+                            .await?
+                    )?
                 );
                 Ok(())
             }
@@ -390,7 +493,8 @@ impl HostJoin {
         let name = self
             .name
             .unwrap_or_else(|| membership::root_name(owner.canonical_path()));
-        let result = membership::join(owner, &client, trust, &self.token, name).await?;
+        let result =
+            membership::join(owner, &client, trust, &self.token, name, self.no_mirror).await?;
         println!(
             "{}",
             json!({
@@ -398,6 +502,7 @@ impl HostJoin {
                 "peerId": result.peer_id,
                 "serverUrl": result.server_url,
                 "relayUrls": result.relay_urls,
+                "mirrorEnabled": !result.no_mirror,
             })
         );
         Ok(())

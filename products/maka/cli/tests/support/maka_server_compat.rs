@@ -20,7 +20,10 @@
 use super::{EnvDirs, build_command};
 use maka_remote_transport::{
     TlsTrust,
-    maka_server::{InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerOptions},
+    maka_server::{
+        InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerOptions,
+        MirrorSessionFilter, RootId,
+    },
     server::RelayTls,
 };
 use serde::{Deserialize, Serialize};
@@ -159,7 +162,12 @@ pub(super) async fn reopen(
     (server, client)
 }
 
-pub(super) async fn verify_live(server: MakaServer, client: MakaServerClient, fixture: &Fixture) {
+pub(super) async fn verify_live(
+    server: MakaServer,
+    client: MakaServerClient,
+    fixture: &Fixture,
+    manifest: &super::CapsuleManifest,
+) {
     let health = client.health().await.unwrap();
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
@@ -175,5 +183,61 @@ pub(super) async fn verify_live(server: MakaServer, client: MakaServerClient, fi
     })
     .await
     .expect("reopened Host did not heartbeat with the new relay");
+    let root = RootId::try_from(fixture.root_id.clone()).unwrap();
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let expected = format!("Pre-upgrade turn complete {}.", manifest.nonce);
+        loop {
+            let search = client
+                .mirror_search(ADMIN, &manifest.room_pre_message, None)
+                .await
+                .unwrap();
+            let room_indexed = search
+                .hits
+                .iter()
+                .any(|hit| hit.session_id == manifest.room_id);
+            if room_indexed
+                && let Ok(transcript) = client
+                    .mirror_transcript(ADMIN, &root, &manifest.primary_session_id)
+                    .await
+                && transcript.messages.iter().any(|message| {
+                    message.role == "assistant" && message.body_text.contains(&expected)
+                })
+            {
+                assert!(transcript.read_only_mirror);
+                assert!(transcript.source_online);
+                let room = client
+                    .mirror_transcript(ADMIN, &root, &manifest.room_id)
+                    .await
+                    .unwrap();
+                assert!(
+                    room.messages
+                        .iter()
+                        .any(|message| message.body_text == manifest.room_pre_message)
+                );
+                let sessions = client
+                    .mirror_sessions(
+                        ADMIN,
+                        &MirrorSessionFilter {
+                            root_id: Some(root),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                if let Some(side) = &manifest.side_session_id {
+                    assert!(
+                        sessions
+                            .sessions
+                            .iter()
+                            .any(|entry| entry.session.session_id == *side)
+                    );
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("reopened Host did not mirror historical Room and Agent text");
     server.shutdown().await.unwrap();
 }
