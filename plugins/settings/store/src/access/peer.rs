@@ -41,14 +41,21 @@ impl PeerId {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PeerAccessSync {
+    Snapshot,
+    Delta,
+}
+
 impl ConfigurationStore {
     pub async fn grant_host_peer_access(&self, peer: PeerId, host_grant: String) -> Result<()> {
         self.transaction(TransactionMode::Immediate, move |tx| {
             clear_local_revocation(tx, &peer)?;
             tx.prepare_cached(
                 "INSERT INTO host_peer_access (peer_id, host_grant) VALUES (?, ?)
-                 ON CONFLICT (peer_id) DO UPDATE SET host_grant = excluded.host_grant
-                 WHERE host_peer_access.host_grant <> excluded.host_grant",
+                 ON CONFLICT (peer_id) DO UPDATE SET
+                    host_grant = excluded.host_grant, directory_managed = 0
+                 WHERE host_peer_access.host_grant <> excluded.host_grant OR directory_managed = 1",
             )?
             .execute(params![peer.as_str(), host_grant])?;
             Ok(())
@@ -95,28 +102,44 @@ impl ConfigurationStore {
         .await
     }
 
-    /// Apply a directory delta under local revocation policy. Return only grants removed.
+    /// Reconcile directory-owned grants under local revocation policy. Return grants removed.
     pub async fn sync_host_peer_access(
         &self,
         host_grant: String,
+        mode: PeerAccessSync,
         authorized: Vec<PeerId>,
         revoked: Vec<PeerId>,
     ) -> Result<Vec<PeerId>> {
         self.transaction(TransactionMode::Immediate, move |tx| {
+            let mut removed = Vec::new();
+            if mode == PeerAccessSync::Snapshot {
+                let peers: Vec<_> = authorized.iter().map(PeerId::as_str).collect();
+                let peers = serde_json::to_string(&peers)?;
+                removed = tx
+                    .prepare_cached(
+                        "DELETE FROM host_peer_access
+                     WHERE directory_managed = 1 AND peer_id NOT IN (SELECT value FROM json_each(?))
+                     RETURNING peer_id",
+                    )?
+                    .query_map([peers], |row| row.get(0).map(PeerId))?
+                    .collect::<rusqlite::Result<_>>()?;
+            }
             let mut grant = tx.prepare_cached(
-                "INSERT INTO host_peer_access (peer_id, host_grant)
-                 SELECT ?1, ?2 WHERE NOT EXISTS (
+                "INSERT INTO host_peer_access (peer_id, host_grant, directory_managed)
+                 SELECT ?1, ?2, 1 WHERE NOT EXISTS (
                      SELECT 1 FROM host_peer_local_revocations WHERE peer_id = ?1
                  )
                  ON CONFLICT (peer_id) DO UPDATE SET host_grant = excluded.host_grant
-                 WHERE host_peer_access.host_grant <> excluded.host_grant",
+                 WHERE host_peer_access.directory_managed = 1
+                   AND host_peer_access.host_grant <> excluded.host_grant",
             )?;
             for peer in authorized {
                 grant.execute(params![peer.as_str(), &host_grant])?;
             }
 
-            let mut remove = tx.prepare_cached("DELETE FROM host_peer_access WHERE peer_id = ?")?;
-            let mut removed = Vec::new();
+            let mut remove = tx.prepare_cached(
+                "DELETE FROM host_peer_access WHERE peer_id = ? AND directory_managed = 1",
+            )?;
             for peer in revoked {
                 if remove.execute([peer.as_str()])? != 0 {
                     removed.push(peer);
@@ -260,7 +283,8 @@ impl ConfigurationStore {
                  VALUES (?1, ?2, ?3, ?4, ?4)
                  ON CONFLICT (peer_id) DO UPDATE SET
                     host_grant = excluded.host_grant, label = excluded.label,
-                    created_at = excluded.created_at, last_active_at = excluded.last_active_at",
+                    created_at = excluded.created_at, last_active_at = excluded.last_active_at,
+                    directory_managed = 0",
             )?
             .execute(params![
                 peer.as_str(),

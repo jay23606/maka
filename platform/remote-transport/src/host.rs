@@ -32,7 +32,7 @@ use std::{
 };
 use tokio::{
     io::join,
-    sync::{broadcast, mpsc, watch},
+    sync::{broadcast, mpsc},
     task::{Id, JoinSet},
     time::{Instant, sleep_until, timeout_at},
 };
@@ -49,10 +49,10 @@ pub struct HostPeerTransport {
     admission: Admission,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 enum Admission {
     PairingWindow,
-    Directory(watch::Receiver<bool>),
+    ExistingGrant,
 }
 
 impl HostPeerTransport {
@@ -82,8 +82,8 @@ impl HostPeerTransport {
     }
 
     /// Directory enrollment grants access before dialing, so no pairing window is needed.
-    pub fn require_directory_grant(mut self, synchronized: watch::Receiver<bool>) -> Self {
-        self.admission = Admission::Directory(synchronized);
+    pub fn require_existing_grant(mut self) -> Self {
+        self.admission = Admission::ExistingGrant;
         self
     }
 
@@ -182,7 +182,7 @@ impl HostPeerTransport {
                         let peer = peer_id.clone();
                         let transport = conn.clone();
                         let host = self.host.clone();
-                        let admission = self.admission.clone();
+                        let admission = self.admission;
                         if matches!(admission, Admission::PairingWindow) {
                             let sas = export_sas(&conn, &self.peer.local_key, &client_key)?;
                             let observation = self.host.peer_handshake_observation(peer_id.clone(), sas.clone());
@@ -294,14 +294,9 @@ async fn serve_connection(
     admission: Admission,
     deadline: Instant,
 ) {
-    if let Admission::Directory(synchronized) = admission {
-        if !*synchronized.borrow() {
-            conn.close(0u32.into(), b"directory synchronization unavailable");
-            return;
-        }
+    if matches!(admission, Admission::ExistingGrant) {
         match host.has_peer_access(peer_id).await {
-            Ok(true) if *synchronized.borrow() => serve_streams(&conn, peer_id, ingress).await,
-            Ok(true) => conn.close(0u32.into(), b"directory synchronization unavailable"),
+            Ok(true) => serve_streams(&conn, peer_id, ingress).await,
             Ok(false) => conn.close(
                 PEER_ACCESS_REVOKED_CODE.into(),
                 b"peer has no directory grant",

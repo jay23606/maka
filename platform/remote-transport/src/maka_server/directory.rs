@@ -373,6 +373,7 @@ pub(super) fn heartbeat(
         params![token.bytes(), routes, caps],
         |row| row.get(0),
     ).optional()?.ok_or(Error::Unauthorized)?;
+    let previous_revision = revision(db)?;
     let directory_revision = if changed {
         let next = advance(db)?;
         db.execute(
@@ -385,15 +386,19 @@ pub(super) fn heartbeat(
             "UPDATE hosts SET last_heartbeat_at_ms = ?2 WHERE token_hash = ?1",
             params![token.bytes(), now],
         )?;
-        revision(db)?
+        previous_revision
     };
     // A cursor from a different database generation requests a complete snapshot.
-    let since = request
+    let cursor = request
         .since_revision
-        .filter(|&since| since <= directory_revision)
-        .unwrap_or(0);
+        .filter(|&since| since <= previous_revision);
+    let (update_kind, since) = match cursor {
+        Some(since) => (DirectoryUpdateKind::Delta, since),
+        None => (DirectoryUpdateKind::Snapshot, 0),
+    };
     let (authorized_devices, revoked_peers) = devices(db, since)?;
     Ok(Heartbeat {
+        update_kind,
         directory_revision,
         authorized_devices,
         revoked_peers,

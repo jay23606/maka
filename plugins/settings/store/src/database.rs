@@ -77,6 +77,11 @@ static MIGRATIONS: &[Migration] = &[
         "host peer local revocations",
         include_str!("../migrations/0007_host_peer_local_revocations.sql"),
     ),
+    Migration::sql(
+        8,
+        "host peer access source",
+        include_str!("../migrations/0008_host_peer_access_source.sql"),
+    ),
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {

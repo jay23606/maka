@@ -32,10 +32,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{
-    sync::{mpsc, watch},
-    task::JoinHandle,
-};
+use tokio::{sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 pub(super) async fn supervise(
@@ -218,8 +215,8 @@ async fn sync_directory(
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
 ) {
-    use maka_host_runtime::application::host::PeerId;
-    use maka_remote_transport::maka_server::HeartbeatRequest;
+    use maka_host_runtime::application::host::{PeerAccessSync, PeerId};
+    use maka_remote_transport::maka_server::{DirectoryUpdateKind, HeartbeatRequest};
 
     const HEARTBEAT: Duration = Duration::from_secs(5);
     const BACKOFF_LIMIT: Duration = Duration::from_secs(30);
@@ -231,7 +228,6 @@ async fn sync_directory(
     };
     let mut scope = host.peer_access_scope();
     let mut delay = HEARTBEAT;
-    let (synchronized, admission) = watch::channel(false);
     let mut transport: Option<Running> = None;
     loop {
         let current_scope = host.peer_access_scope();
@@ -256,7 +252,11 @@ async fn sync_directory(
                 .into_iter()
                 .map(|peer| PeerId::new(peer.into()))
                 .collect::<Result<_, _>>()?;
-            host.sync_peer_access(authorized, revoked).await?;
+            let mode = match update.update_kind {
+                DirectoryUpdateKind::Snapshot => PeerAccessSync::Snapshot,
+                DirectoryUpdateKind::Delta => PeerAccessSync::Delta,
+            };
+            host.sync_peer_access(mode, authorized, revoked).await?;
 
             let changed = membership
                 .refresh_relays(
@@ -268,15 +268,13 @@ async fn sync_directory(
             if changed {
                 request.relay_urls.clone_from(&membership.relay_urls);
             }
-            if changed
+            if (changed
                 || transport
                     .as_ref()
-                    .is_some_and(|running| running.task.is_finished())
+                    .is_some_and(|running| running.task.is_finished()))
+                && let Some(running) = transport.take()
             {
-                synchronized.send_replace(false);
-                if let Some(running) = transport.take() {
-                    running.stop().await?;
-                }
+                running.stop().await?;
             }
             if transport.is_none() {
                 transport = Some(start_joined(
@@ -284,7 +282,6 @@ async fn sync_directory(
                     membership.relays()?,
                     ingress.clone(),
                     stop,
-                    admission.clone(),
                 ));
             }
             Ok::<_, HostError>(update.directory_revision)
@@ -292,13 +289,11 @@ async fn sync_directory(
         .await;
         match result {
             Ok(revision) => {
-                synchronized.send_replace(true);
                 request.since_revision = Some(revision);
                 delay = HEARTBEAT;
             }
             Err(error) => {
-                // Keep admitted connections alive. New connections require a fresh snapshot.
-                synchronized.send_replace(false);
+                // A running transport continues to admit the last synchronized grants.
                 request.since_revision = None;
                 log::warn!("Maka Server heartbeat or directory sync failed: {error}");
                 delay = (delay * 2).min(BACKOFF_LIMIT);
@@ -309,7 +304,6 @@ async fn sync_directory(
             () = tokio::time::sleep(delay) => {}
         }
     }
-    synchronized.send_replace(false);
     if let Some(running) = transport
         && let Err(error) = running.stop().await
     {
@@ -322,7 +316,6 @@ fn start_joined(
     relays: Vec<Relay>,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
-    synchronized: watch::Receiver<bool>,
 ) -> Running {
     let cancel = stop.child_token();
     let task = tokio::spawn({
@@ -337,7 +330,7 @@ fn start_joined(
             let result = match transport {
                 Ok(transport) => {
                     transport
-                        .require_directory_grant(synchronized)
+                        .require_existing_grant()
                         .serve(ingress, cancel, |_, _| {})
                         .await
                 }

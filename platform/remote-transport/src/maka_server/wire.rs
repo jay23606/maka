@@ -258,9 +258,17 @@ pub struct HeartbeatRequest {
     pub since_revision: Option<u64>,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DirectoryUpdateKind {
+    Snapshot,
+    Delta,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Heartbeat {
+    pub update_kind: DirectoryUpdateKind,
     pub directory_revision: u64,
     pub relay_urls: Vec<RelayEndpoint>,
     pub relay_auth_token: Option<String>,

@@ -216,10 +216,11 @@ impl Host {
     /// Trusted embedding only. Keep the durable delta and live revocations together.
     pub async fn sync_peer_access(
         self: &Arc<Self>,
+        mode: super::PeerAccessSync,
         authorized: Vec<PeerId>,
         revoked: Vec<PeerId>,
     ) -> Result<()> {
-        if authorized.is_empty() && revoked.is_empty() {
+        if mode == super::PeerAccessSync::Delta && authorized.is_empty() && revoked.is_empty() {
             return Ok(());
         }
         let host = self.clone();
@@ -231,7 +232,7 @@ impl Host {
             let grant = host.peer_access_scope();
             let removed = host
                 .access
-                .sync_host_peer_access(grant, authorized, revoked)
+                .sync_host_peer_access(grant, mode, authorized, revoked)
                 .await
                 .map_err(|error| error.to_string())?;
             for peer in removed {

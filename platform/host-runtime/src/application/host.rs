@@ -38,7 +38,7 @@ use super::transport::{
 use super::{Application, NativeRegistry, Result};
 use crate::ipc::{LocalListener, LocalStream};
 use access::{Authority, Principal};
-pub use maka_config::access::{HostPeerAccess, PeerId};
+pub use maka_config::access::{HostPeerAccess, PeerAccessSync, PeerId};
 use maka_event_log::root_store::RootStore;
 use maka_plugin_core::deployment::DeploymentRef;
 use maka_remote_pairing::RelayEndpoint;

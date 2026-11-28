@@ -236,18 +236,11 @@ impl MakaServer {
             }),
         };
         let router = api::router(api.clone());
-        let permits = Arc::new(Semaphore::new(128));
         if let Some(listener) = http {
-            tasks.spawn(serve(
-                listener,
-                None,
-                router.clone(),
-                stop.clone(),
-                permits.clone(),
-            ));
+            tasks.spawn(serve(listener, None, router.clone(), stop.clone()));
         }
         if let Some(listener) = https {
-            tasks.spawn(serve(listener, api_tls, router, stop.clone(), permits));
+            tasks.spawn(serve(listener, api_tls, router, stop.clone()));
         }
         Ok((
             Self {
@@ -336,8 +329,8 @@ async fn serve(
     tls: Option<TlsAcceptor>,
     router: Router,
     stop: CancellationToken,
-    permits: Arc<Semaphore>,
 ) -> Result<()> {
+    let permits = Arc::new(Semaphore::new(128));
     let mut connections = JoinSet::new();
     let result = loop {
         tokio::select! {
@@ -384,6 +377,7 @@ async fn serve(
 async fn serve_http(stream: impl AsyncRead + AsyncWrite + Unpin, router: Router) {
     let service = TowerToHyperService::new(router);
     if let Err(error) = http1::Builder::new()
+        .keep_alive(false)
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(10))
         .serve_connection(TokioIo::new(stream), service)

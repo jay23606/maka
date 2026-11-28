@@ -51,7 +51,10 @@ mod maka_server_compat;
 use futures_util::{FutureExt, future::BoxFuture};
 use host::Host;
 use maka_capabilities::call::{Attachments, ReadResource, ResourceEncoding};
-use maka_config::{ConfigurationStore, access::PeerId};
+use maka_config::{
+    ConfigurationStore,
+    access::{PeerAccessSync, PeerId},
+};
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_host_runtime::application::{host::Client, transport::Reply};
 use maka_mock_ai::{
@@ -187,6 +190,8 @@ struct CapsuleManifest {
     host_peer_id: Option<String>,
     #[serde(default)]
     locally_revoked_peer_id: Option<String>,
+    #[serde(default)]
+    directory_peer_id: Option<String>,
     #[serde(default)]
     host_pairing_invite: bool,
     #[serde(default)]
@@ -1637,6 +1642,13 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             .await
             .unwrap();
         assert!(settings.revoke_host_peer_access(locally_revoked).await.unwrap());
+        let directory_peer_id = format!("compat-directory-peer-{nonce}");
+        settings.sync_host_peer_access(
+            COMPAT_PEER_GRANT.into(),
+            PeerAccessSync::Delta,
+            vec![PeerId::new(directory_peer_id.clone()).unwrap(), PeerId::new(host_peer_id.clone()).unwrap()],
+            Vec::new(),
+        ).await.unwrap();
         save_compat_relay(
             &settings,
             maka_config::remote_access::RelayAuthUpdate::Replace(COMPAT_RELAY_TOKEN.into()),
@@ -1680,6 +1692,7 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             migrations,
             host_peer_id: Some(host_peer_id),
             locally_revoked_peer_id: Some(locally_revoked_peer_id),
+            directory_peer_id: Some(directory_peer_id),
             host_pairing_invite: true,
             project_mcp_trusted: true,
             remote_relay_configured: true,
@@ -2554,10 +2567,14 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         save_compat_relay(&settings, RelayAuthUpdate::Clear).await;
         assert!(!settings.remote_access_config().await.unwrap().relays[0].has_auth_token);
 
+        if let Some(peer_id) = &manifest.directory_peer_id {
+            // The first heartbeat from the reopened Host applied an empty device snapshot.
+            assert!(!settings.has_host_peer_access(PeerId::new(peer_id.clone()).unwrap(), COMPAT_PEER_GRANT.into()).await.unwrap());
+        }
         if let Some(peer_id) = &manifest.locally_revoked_peer_id {
             let peer = PeerId::new(peer_id.clone()).unwrap();
             settings
-                .sync_host_peer_access(COMPAT_PEER_GRANT.into(), vec![peer.clone()], Vec::new())
+                .sync_host_peer_access(COMPAT_PEER_GRANT.into(), PeerAccessSync::Snapshot, vec![peer.clone()], Vec::new())
                 .await
                 .unwrap();
             assert!(!settings.has_host_peer_access(peer, COMPAT_PEER_GRANT.into()).await.unwrap());

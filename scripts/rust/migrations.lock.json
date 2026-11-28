@@ -309,6 +309,10 @@
       "plugins/settings/store/migrations/0007_host_peer_local_revocations.sql": {
         "version": 7,
         "sha384": "13b91b0617e8c1cfe4b81cfb424c3a339bea4f0cb0fa5c6a8fca366384c5e581e36d9c5f716f16afb5dd6fa0f653c642"
+      },
+      "plugins/settings/store/migrations/0008_host_peer_access_source.sql": {
+        "version": 8,
+        "sha384": "807e8bfccf89f56a35a75ad7e898a1bb62ae6793626fb478801a97eef5a7d75572d3a275405f7f3227b71423af122e1c"
       }
     },
     "deployment": {

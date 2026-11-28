@@ -38,10 +38,16 @@ use maka_remote_transport::{
         DeviceRole, Invite, InviteRequest, InviteRole, MakaServer, MakaServerClient,
         MakaServerOptions, Notification, ServerReady,
     },
+    server::RelayTls,
 };
 use serde_json::{Value, json};
 use std::{
-    convert::Infallible, os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration,
+    convert::Infallible,
+    io::BufRead as _,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
 };
 use tokio::{
     net::TcpListener,
@@ -305,7 +311,7 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
             candidate
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::inherit())
+                .stderr(Stdio::piped())
                 .spawn()
                 .unwrap(),
         );
@@ -315,6 +321,33 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         let mut local_a = Client::connect(socket, Some(epoch)).await.unwrap();
         read_logs(&mut local_a).await;
         assert_revoked(&peers, peer_a).await;
+
+        let database = a.directory.path().join("server/server.sqlite");
+        let (release, writer) = hold_directory_writer(database.clone()).await;
+        let stderr = alpha.child.as_mut().unwrap().stderr.take().unwrap();
+        let heartbeat_failed = tokio::task::spawn_blocking(move || {
+            let mut lines = std::io::BufReader::new(stderr).lines();
+            assert!(lines.any(|line| {
+                line.unwrap().contains("Maka Server heartbeat or directory sync failed")
+            }));
+            lines
+        });
+        let candidate_log = timeout(Duration::from_secs(20), heartbeat_failed)
+            .await.unwrap().unwrap();
+        let relay = Relay::new(&health.relay_urls[0], None, Some("fixture-relay".into())).unwrap();
+        let witness_endpoint = PeerEndpoint::bind(&unused_identity, &[relay], false).await.unwrap();
+        let key = parse_peer_id(peer_a).unwrap();
+        timeout(Duration::from_secs(10), async {
+            let connection = witness_endpoint.connect(&key).await.unwrap();
+            let mut remote = connection.connect_client().await.unwrap();
+            read_logs(&mut remote).await;
+            remote.close().await.unwrap();
+            connection.close();
+        }).await.expect("a synchronized Host should still admit an authorized peer while its API is unavailable");
+        witness_endpoint.close().await;
+        release.send(()).unwrap();
+        writer.await.unwrap();
+
 
         let denied = client
             .revoke(&rejoined.device_token, peer_id.clone().try_into().unwrap())
@@ -352,19 +385,7 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
             .await
             .unwrap();
         assert!(witness_revocation.revoked);
-        let (release, held) = oneshot::channel();
-        let (locked, acquired) = oneshot::channel();
-        let database = a.directory.path().join("server/server.sqlite");
-        let writer = tokio::task::spawn_blocking(move || {
-            let mut db = rusqlite::Connection::open(database).unwrap();
-            let tx = db
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .unwrap();
-            locked.send(()).unwrap();
-            let _ = held.blocking_recv();
-            tx.rollback().unwrap();
-        });
-        acquired.await.unwrap();
+        let (release, writer) = hold_directory_writer(database).await;
 
         let mut second = Host::spawn_with(&executable, &b.root, &b.home, &b.workspace).unwrap();
         let (mut local_b, socket_b) = second.ready().await.unwrap();
@@ -507,6 +528,7 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
 
         local_a.quit().await.unwrap();
         assert!(alpha.wait_for_exit().success());
+        drop(candidate_log);
         second.quit(&mut local_b).await.unwrap();
         assert!(alpha.cleanup());
         assert!(beta.cleanup());
@@ -514,6 +536,24 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
     })
     .await
     .expect("Maka Server end-to-end test timed out");
+}
+
+async fn hold_directory_writer(
+    database: PathBuf,
+) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (release, held) = oneshot::channel();
+    let (locked, acquired) = oneshot::channel();
+    let writer = tokio::task::spawn_blocking(move || {
+        let mut db = rusqlite::Connection::open(database).unwrap();
+        let tx = db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        locked.send(()).unwrap();
+        let _ = held.blocking_recv();
+        tx.rollback().unwrap();
+    });
+    acquired.await.unwrap();
+    (release, writer)
 }
 
 async fn wait_for_grant(
@@ -592,8 +632,8 @@ fn rejection<T>(result: maka_remote_transport::Result<T>) -> String {
     }
 }
 
-async fn local_server(path: &Path, webhook: Option<reqwest::Url>) -> (MakaServer, ServerReady) {
-    MakaServer::bind(MakaServerOptions {
+fn local_options(path: &Path) -> MakaServerOptions {
+    MakaServerOptions {
         state_dir: path.to_owned(),
         relay_http: Some("127.0.0.1:0".parse().unwrap()),
         relay_https: None,
@@ -605,7 +645,14 @@ async fn local_server(path: &Path, webhook: Option<reqwest::Url>) -> (MakaServer
         publish_pin: false,
         relay_auth_token: None,
         admin_token: None,
+        notify_webhook: None,
+    }
+}
+
+async fn local_server(path: &Path, webhook: Option<reqwest::Url>) -> (MakaServer, ServerReady) {
+    MakaServer::bind(MakaServerOptions {
         notify_webhook: webhook,
+        ..local_options(path)
     })
     .await
     .unwrap()
@@ -678,8 +725,31 @@ async fn api_releases_slow_bodies_and_bounds_open_connections() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let temp = tempfile::tempdir().unwrap();
-    let (server, ready) = local_server(temp.path(), None).await;
+    let tls = RelayTls::self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let trust = TlsTrust::LeafSha256(tls.cert_sha256());
+    let (server, ready) = MakaServer::bind(MakaServerOptions {
+        api_https: Some("127.0.0.1:0".parse().unwrap()),
+        credentials: Some(tls),
+        ..local_options(temp.path())
+    })
+    .await
+    .unwrap();
     let addr = ready.api_http_addr.unwrap();
+
+    let mut short = tokio::net::TcpStream::connect(addr).await.unwrap();
+    short
+        .write_all(
+            b"GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut response = String::new();
+    timeout(Duration::from_secs(2), short.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+
     let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
     slow.write_all(b"POST /api/v1/devices/join HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 32\r\n\r\n{").await.unwrap();
     let mut response = String::new();
@@ -702,8 +772,10 @@ async fn api_releases_slow_bodies_and_bounds_open_connections() {
         .await
         .unwrap();
     assert!(matches!(closed, Ok(0)) || closed.is_err());
+    let tls_client = MakaServerClient::new(&ready.server_url, trust).unwrap();
+    assert!(tls_client.health().await.unwrap().ok);
     drop(occupied);
-    let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+    let client = MakaServerClient::new(&format!("http://{addr}"), TlsTrust::System).unwrap();
     assert!(client.health().await.unwrap().ok);
     server.shutdown().await.unwrap();
 }
