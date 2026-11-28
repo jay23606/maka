@@ -1243,6 +1243,37 @@ async fn open_compat_settings(root: &Path) -> ConfigurationStore {
     ConfigurationStore::for_root(Arc::new(owner)).await.unwrap()
 }
 
+// The release CLI takes the OS account lease even with a fixture HOME. Reap only
+// the scratch Root's entries, after its Host and all CLI children have exited.
+async fn remove_fixture_control(root: &Path) {
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        if !root.join(maka_event_log::root::ROOT_MARKER).try_exists()? {
+            return Ok(());
+        }
+        let location = maka_event_log::root::resolve(&root)?;
+        let namespaces = RootNamespaces::for_current_account()?;
+        let control = namespaces.control.join(location.root_id());
+        let lock = namespaces
+            .ownership
+            .join(format!("{}.lock", location.root_id()));
+        if control.try_exists()? && lock.try_exists()? {
+            let owner = RootOwner::open_existing(&root, &namespaces)?;
+            drop(owner);
+        }
+        if control.try_exists()? {
+            fs::remove_dir_all(control)?;
+        }
+        if lock.try_exists()? {
+            fs::remove_file(lock)?;
+        }
+        Ok(())
+    })
+    .await
+    .expect("fixture control cleanup worker")
+    .expect("remove fixture control directories");
+}
+
 async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
     fs::create_dir_all(capsule_dir).unwrap();
     let canonical_base = fs::canonicalize(capsule_dir).unwrap();
@@ -1703,6 +1734,9 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
     .await;
 
     let cleanup = host.cleanup().await;
+    if cleanup.is_ok() {
+        remove_fixture_control(&dirs.root).await;
+    }
     let manifest = match outcome {
         Ok(m) => {
             server.shutdown().await;
@@ -2390,13 +2424,28 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert_eq!(declined_view["trusted"], false, "{declined_view}");
         assert_eq!(declined_view["declined"], true, "{declined_view}");
 
+        let evidence_digest = maka_agent_facts::artifact::content_digest(ATTACHMENT_BYTES);
+        let payload: Arc<dyn ReadResource> = Arc::new(FixtureAttachment);
+        let evidence = call(
+            &client,
+            "agent",
+            "uploadAttachment",
+            json!({
+                "sessionId":manifest.room_id,"name":"upgraded-room.txt",
+                "bytes":ATTACHMENT_BYTES.len(),"digest":evidence_digest,
+            }),
+            Attachments::from([("file".into(), payload)]),
+        )
+        .await;
+        assert_eq!(evidence["kind"], "uploaded", "{evidence}");
         let room_post = call(
             &client,
             "agent",
             "send",
             json!({
                 "sessionId": manifest.room_id,
-                "message": format!("compat-room-post-{post_nonce}")
+                "message": format!("compat-room-post-{post_nonce}"),
+                "attachments": [evidence["attachment"]["id"]]
             }),
             Attachments::new(),
         )
@@ -2420,6 +2469,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 && room_hist_str.contains(&format!("compat-room-post-{post_nonce}")),
             "upgraded Room history missing pre or post message: {room_hist}"
         );
+        let publication = room_hist["page"]["items"].as_array().unwrap().iter()
+            .find(|post| post["id"] == room_post["messageId"]).unwrap();
+        assert_eq!(publication["publishedEvidence"][0]["digest"], evidence_digest);
+        assert_eq!(publication["publishedEvidence"][0]["bytes"], ATTACHMENT_BYTES.len());
 
         let post_recall = recall_search(&client, &post_nonce).await;
         assert!(
@@ -2770,6 +2823,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     .await;
 
     let cleanup = host.cleanup().await;
+    if cleanup.is_ok() {
+        remove_fixture_control(&dirs.root).await;
+        remove_fixture_control(&work_tmp.path().join("opened-upgraded-checkpoint")).await;
+    }
 
     match outcome {
         Ok(()) => {

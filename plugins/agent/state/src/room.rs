@@ -22,8 +22,9 @@ use maka_agent_facts::{
     durable::{RunOwner, Terminal, UnixMillis},
     input::MessageInput,
     room::{
-        RoomActor, RoomAuthor, RoomDelivery, RoomDeliveryState, RoomMember, RoomMessage, RoomPage,
-        RoomParticipantActivity, RoomPosition, RoomReaction, RoomSearchMatch, RoomState,
+        PublishedEvidence, RoomActor, RoomAuthor, RoomDelivery, RoomDeliveryState, RoomMember,
+        RoomMessage, RoomPage, RoomParticipantActivity, RoomPosition, RoomReaction,
+        RoomSearchMatch, RoomState,
     },
 };
 use maka_event_log::{
@@ -51,6 +52,7 @@ pub struct Post {
     pub reply_to: Option<String>,
     pub mentions: Vec<String>,
     pub deliveries: Vec<RoomDelivery>,
+    pub published_evidence: Vec<PublishedEvidence>,
 }
 
 /// Snapshot of recent Room context used to orient a mentioned Agent without extra round-trips.
@@ -113,6 +115,22 @@ impl RoomStore {
             owner: self.owner.clone(),
             session,
             member_sessions,
+        }
+    }
+
+    pub fn remote_member_statement(
+        &self,
+        room: String,
+        root: String,
+        session: String,
+        added_at: Option<UnixMillis>,
+    ) -> RemoteMemberStatement {
+        RemoteMemberStatement {
+            owner: self.owner.clone(),
+            room,
+            root,
+            session,
+            added_at,
         }
     }
 
@@ -329,6 +347,7 @@ impl Statement for PostStatement {
             reply_to,
             mentions,
             deliveries,
+            published_evidence,
         } = self.post;
         let mut message = RoomMessage {
             id,
@@ -339,6 +358,7 @@ impl Statement for PostStatement {
             reply_to,
             mentions,
             deliveries,
+            published_evidence,
             edited_at: None,
             deleted_at: None,
             reactions: Vec::new(),
@@ -411,6 +431,52 @@ impl Statement for PostStatement {
 
     fn committed(value: RoomMessage) -> RoomMessage {
         value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        isolated_rejection(error)
+    }
+}
+
+pub struct RemoteMemberStatement {
+    owner: RunOwner,
+    room: String,
+    root: String,
+    session: String,
+    added_at: Option<UnixMillis>,
+}
+
+impl Statement for RemoteMemberStatement {
+    type Value = bool;
+    type Output = bool;
+
+    fn execute(self, db: &Connection) -> Result<Prepared<bool>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        ensure_room_writable(db, &owner, &self.room)?;
+        let changed = match self.added_at {
+            Some(at) => db.execute(
+                "INSERT OR IGNORE INTO agent_room_remote_members(owner, session, member_root, member_session, added_at)
+                 VALUES(?,?,?,?,?)",
+                params![owner, self.room, self.root, self.session, at.0],
+            )?,
+            None => db.execute(
+                "DELETE FROM agent_room_remote_members WHERE owner=? AND session=? AND member_root=? AND member_session=?",
+                params![owner, self.room, self.root, self.session],
+            )?,
+        } != 0;
+        Ok(Prepared {
+            value: changed,
+            changed,
+            notification: if changed {
+                Notification::METADATA.with_sessions([self.room])
+            } else {
+                Notification::NONE
+            },
+        })
+    }
+
+    fn committed(changed: bool) -> bool {
+        changed
     }
 
     fn isolated_rejection(error: &StoreError) -> bool {
@@ -837,7 +903,7 @@ fn can_mutate_message(author: &RoomAuthor, actor: &RoomActor) -> bool {
         (RoomAuthor::Session { execution }, RoomActor::Session { session_id }) => {
             execution.session_id == *session_id
         }
-        (RoomAuthor::Human, RoomActor::Session { .. }) => false,
+        (RoomAuthor::Human | RoomAuthor::Remote { .. }, RoomActor::Session { .. }) => false,
     }
 }
 
@@ -967,6 +1033,15 @@ fn watch_revision(c: &Connection, owner: &str, session: &str) -> Result<u64, Sto
         mix_u64(&mut hash, seq as u64);
         mix_u64(&mut hash, stopped as u64);
         mix_bytes(&mut hash, terminal.as_bytes());
+    }
+    let mut statement = c.prepare_cached(
+        "SELECT member_root, member_session FROM agent_room_remote_members
+         WHERE owner=? AND session=? ORDER BY member_root, member_session",
+    )?;
+    let mut rows = statement.query(params![owner, session])?;
+    while let Some(row) = rows.next()? {
+        mix_bytes(&mut hash, row.get::<_, String>(0)?.as_bytes());
+        mix_bytes(&mut hash, row.get::<_, String>(1)?.as_bytes());
     }
     // Mask to 53 bits so JSON -> JS number preserves exact equality.
     Ok(hash & ((1u64 << 53) - 1))
@@ -1339,7 +1414,28 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
         ordered_ids.push(id.clone());
         roster_meta.insert(id, unsigned(at)?);
     }
-    resolve_participants(c, owner, &ordered_ids, &roster_meta)
+    let mut members = resolve_participants(c, owner, &ordered_ids, &roster_meta)?;
+    let mut statement = c.prepare_cached(
+        "SELECT member_root, member_session, added_at FROM agent_room_remote_members
+         WHERE owner=? AND session=? ORDER BY added_at, member_root, member_session",
+    )?;
+    let mut rows = statement.query(params![owner, session])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(1)?;
+        members.push(RoomMember {
+            root_id: Some(row.get(0)?),
+            title: id.clone(),
+            session_id: id,
+            preset_name: None,
+            workspace_path: String::new(),
+            activity: RoomParticipantActivity::Idle,
+            pending_interactions: 0,
+            archived: false,
+            unavailable: false,
+            added_at: Some(unsigned(row.get(2)?)?),
+        });
+    }
+    Ok(members)
 }
 
 fn resolve_participants(
@@ -1396,6 +1492,7 @@ fn resolve_participants(
                 RoomParticipantActivity::Idle
             };
             result.push(RoomMember {
+                root_id: None,
                 session_id: id.clone(),
                 title,
                 preset_name,
@@ -1408,6 +1505,7 @@ fn resolve_participants(
             });
         } else {
             result.push(RoomMember {
+                root_id: None,
                 session_id: id.clone(),
                 title: short_session_label(id),
                 preset_name: None,
@@ -1530,6 +1628,7 @@ fn enrich_messages(
         let seq = integer(msg.sequence)?;
         for delivery in &msg.deliveries {
             match delivery {
+                RoomDelivery::RemotePending { .. } => {}
                 RoomDelivery::Rejected { session_id, reason } => {
                     states.push(RoomDeliveryState::Rejected {
                         session_id: session_id.clone(),
@@ -1825,6 +1924,7 @@ mod tests {
         PostStatement {
             owner: owner.clone(),
             post: Post {
+                published_evidence: Vec::new(),
                 session: "room_a".into(),
                 id: "m1".into(),
                 at: UnixMillis(10),
@@ -1843,6 +1943,7 @@ mod tests {
         PostStatement {
             owner: owner.clone(),
             post: Post {
+                published_evidence: Vec::new(),
                 session: "room_a".into(),
                 id: "m2".into(),
                 at: UnixMillis(20),
@@ -1861,6 +1962,7 @@ mod tests {
         PostStatement {
             owner: owner.clone(),
             post: Post {
+                published_evidence: Vec::new(),
                 session: "room_a".into(),
                 id: "m3".into(),
                 at: UnixMillis(30),
@@ -1925,6 +2027,7 @@ mod tests {
         PostStatement {
             owner: owner.clone(),
             post: Post {
+                published_evidence: Vec::new(),
                 session: "room_b".into(),
                 id: "mb1".into(),
                 at: UnixMillis(40),
@@ -1994,6 +2097,7 @@ mod tests {
         PostStatement {
             owner: owner.clone(),
             post: Post {
+                published_evidence: Vec::new(),
                 session: "room_search".into(),
                 id: "m1".into(),
                 at: UnixMillis(1000),
@@ -2113,6 +2217,7 @@ mod tests {
         PostStatement {
             owner: owner.clone(),
             post: Post {
+                published_evidence: Vec::new(),
                 session: "room_sync".into(),
                 id: "m1".into(),
                 at: UnixMillis(10),
@@ -2134,6 +2239,7 @@ mod tests {
         PostStatement {
             owner: owner.clone(),
             post: Post {
+                published_evidence: Vec::new(),
                 session: "room_sync".into(),
                 id: "m2".into(),
                 at: UnixMillis(20),
@@ -2154,6 +2260,7 @@ mod tests {
         PostStatement {
             owner: owner.clone(),
             post: Post {
+                published_evidence: Vec::new(),
                 session: "room_sync".into(),
                 id: "m3".into(),
                 at: UnixMillis(25),
@@ -2191,6 +2298,7 @@ mod tests {
         PostStatement {
             owner: owner.clone(),
             post: Post {
+                published_evidence: Vec::new(),
                 session: "room_sync".into(),
                 id: "m4".into(),
                 at: UnixMillis(40),
