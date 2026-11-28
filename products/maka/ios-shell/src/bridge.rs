@@ -17,10 +17,12 @@
  * under the License.
  */
 
+mod operation;
+
 use maka_remote_client::{
-    Attachments, DeviceIdentity, HostProfile, PairingNameError, PendingPairing, ReadResource,
-    RelayAuthorization, RemoteCallHandle, RemoteClientError, RemoteHostConnection, SavedHosts,
-    TlsTrust, validate_pairing_name,
+    DeviceIdentity, FleetRouter, HostProfile, PairingNameError, PendingOperationJournal,
+    PendingPairing, RelayAuthorization, RemoteCallHandle, RemoteClientError, RemoteHostConnection,
+    RootId, SavedHosts, TlsTrust, validate_pairing_name,
 };
 use nsh_engine::{HostCall, HostChannel, HostSender};
 use serde::{Deserialize, Serialize};
@@ -30,20 +32,21 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex as SyncMutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     runtime::Handle,
-    sync::{Mutex, oneshot, watch},
+    sync::{Mutex, oneshot},
     task::AbortHandle,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+use operation::Operations;
 
 const PAIR_SCHEME: &str = "maka://pair/v1?payload=";
-const PROGRESS_WINDOW: u64 = 8;
-const PROGRESS_ACK_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.bootstrap",
     "ios.beginPairing",
@@ -55,7 +58,6 @@ pub const ALLOWED_HOST_CALLS: &[&str] = &[
     "ios.removeHost",
     "ios.networkChange",
     "ios.renameHost",
-    "ios.setFilter",
     "ios.hostQuery",
     "ios.hostMutate",
     "ios.ackMutationProgress",
@@ -86,19 +88,19 @@ struct Direct {
     endpoint: String,
     bearer: String,
     client_instance: Option<String>,
-    root_id: String,
+    root_id: RootId,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Root {
-    root_id: String,
+    root_id: RootId,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RenameHost {
-    root_id: String,
+    root_id: RootId,
     host_name: String,
 }
 
@@ -124,7 +126,7 @@ enum NameEditOutcome {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ConnectHost {
-    root_id: String,
+    root_id: RootId,
     #[serde(default)]
     automatic: bool,
     relay_url: Option<String>,
@@ -134,7 +136,7 @@ struct ConnectHost {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Rpc {
-    root_id: Option<RootId>,
+    root_id: RootId,
     anchor_session: Option<String>,
     generation: Option<u64>,
     endpoint: String,
@@ -152,8 +154,6 @@ struct SubscriptionHandle {
     generation: u64,
 }
 
-type RootId = String;
-
 struct Attempt {
     id: u64,
     cancel: CancellationToken,
@@ -165,7 +165,7 @@ enum Admission {
 }
 
 struct Redeeming {
-    root: RootId,
+    root: String,
     pause_on_save: bool,
 }
 
@@ -192,8 +192,6 @@ struct Pending {
 struct ActiveHost {
     id: u64,
     info: Value,
-    calls: RemoteCallHandle,
-    receipt_scope: Option<ReceiptScope>,
     retired: CancellationToken,
     subscriptions: BTreeMap<String, (u64, AbortHandle)>,
 }
@@ -207,39 +205,16 @@ impl Drop for ActiveHost {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct ReceiptScope {
-    root: String,
-    host_peer_id: String,
-}
-
-struct ProgressWindow {
-    sent: u64,
-    acknowledged: watch::Sender<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ProgressAck {
-    delivery_id: u64,
-    sequence: u64,
-}
-
 #[derive(Default)]
 struct State {
     generation: u64,
     pairing: Option<Attempt>,
     pending: Option<Pending>,
     redeeming: BTreeMap<u64, Redeeming>,
-    mutation_progress: BTreeMap<u64, ProgressWindow>,
-    // The legacy pairing screen also uses cancelPairing for manual WebSocket admission.
-    manual: Option<RootId>,
-    connections: BTreeMap<RootId, ActiveHost>,
-    admissions: BTreeMap<RootId, Admission>,
-    profiles: BTreeMap<RootId, HostProfile>,
-    credentials: BTreeMap<RootId, Arc<RelayCredential>>,
-    filter: Option<RootId>,
-    uncertain: BTreeMap<ReceiptScope, Vec<Value>>,
+    connections: BTreeMap<String, ActiveHost>,
+    admissions: BTreeMap<String, Admission>,
+    profiles: BTreeMap<String, HostProfile>,
+    credentials: BTreeMap<String, Arc<RelayCredential>>,
 }
 
 impl State {
@@ -267,115 +242,51 @@ impl State {
         if let Some(Admission::Connecting(attempt)) = self.admissions.remove(root) {
             attempt.cancel.cancel();
         }
-        if self.manual.as_deref() == Some(root) {
-            self.manual = None;
-        }
     }
 
     fn admitting(&self, root: &str, id: u64) -> bool {
         matches!(self.admissions.get(root), Some(Admission::Connecting(attempt)) if attempt.id == id)
     }
 
-    fn remove_connection(&mut self, root: &str) {
-        self.connections.remove(root);
-    }
-
-    fn latest_connection(&self) -> Option<(&RootId, &ActiveHost)> {
-        self.connections.iter().max_by_key(|(_, active)| active.id)
-    }
-
     fn current(&self, root: &str, id: u64) -> Option<&ActiveHost> {
         self.connections.get(root).filter(|active| active.id == id)
+    }
+
+    fn knows_root(&self, root: &str) -> bool {
+        self.profiles.contains_key(root)
+            || self.connections.contains_key(root)
+            || self.admissions.contains_key(root)
+            || self.redeeming.values().any(|redeem| redeem.root == root)
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.pairing.root_id() == root)
     }
 }
 
 pub struct HostBridge {
-    bridge: Bridge,
+    bridge: Arc<Bridge>,
 }
 
-#[derive(Clone)]
 struct Bridge {
-    state: Arc<Mutex<State>>,
-    identity: Arc<DeviceIdentity>,
+    state: Mutex<State>,
+    fleet: FleetRouter,
+    operations: Operations,
+    identity: DeviceIdentity,
     peer_id: Arc<str>,
     saved: Arc<SyncMutex<SavedHosts>>,
     profile_path: PathBuf,
-    profile_edits: Arc<Mutex<()>>,
-    pending_uri: Arc<SyncMutex<Option<String>>>,
+    profile_edits: Mutex<()>,
+    pending_uri: SyncMutex<Option<String>>,
     channel: HostChannel,
-    snapshot_revision: Arc<AtomicU64>,
+    snapshot_revision: AtomicU64,
     shutdown: CancellationToken,
-    progress_ack_stall_timeout: Duration,
+    tasks: TaskTracker,
     runtime: Handle,
 }
 
-struct MutationProgress<'a> {
-    sender: HostSender,
-    progress_id: &'a str,
-    delivery_id: u64,
-    retired: CancellationToken,
-    ack: watch::Receiver<u64>,
-    stalled: AtomicBool,
-}
-
-impl MutationProgress<'_> {
-    async fn emit(&self, bridge: &Bridge, root: &str, generation: u64, value: Value) {
-        if self.stalled.load(Ordering::Relaxed) {
-            return;
-        }
-        let mut ack = self.ack.clone();
-        let mut event = json!({
-            "rootId": root, "generation": generation, "progressId": self.progress_id,
-            "deliveryId": self.delivery_id,
-        });
-        event["value"] = value;
-        loop {
-            let mut state = bridge.state.lock().await;
-            if self.retired.is_cancelled() || state.current(root, generation).is_none() {
-                return;
-            }
-            let window = state
-                .mutation_progress
-                .get_mut(&self.delivery_id)
-                .expect("active delivery");
-            if window.sent - *ack.borrow_and_update() < PROGRESS_WINDOW {
-                let sequence = window.sent + 1;
-                event["sequence"] = sequence.into();
-                if self
-                    .sender
-                    .send("ios.mutationProgress", event)
-                    .expect("valid progress event name")
-                {
-                    window.sent = sequence;
-                }
-                return;
-            }
-            drop(state);
-            // A dead or stalled consumer must not hold up the terminal receipt.
-            tokio::select! {
-                biased;
-                _ = self.retired.cancelled() => return,
-                _ = self.sender.closed() => return,
-                changed = ack.changed() => {
-                    if changed.is_err() {
-                        return;
-                    }
-                }
-                _ = tokio::time::sleep(bridge.progress_ack_stall_timeout) => {
-                    self.stalled.store(true, Ordering::Relaxed);
-                    log::warn!(
-                        "iOS mutation progress ACK stalled for Host {root}, delivery {}; continuing without progress",
-                        self.delivery_id,
-                    );
-                    return;
-                }
-            }
-        }
-    }
-}
-
 impl HostBridge {
-    pub fn attach(
+    pub async fn attach(
         channel: HostChannel,
         support_dir: PathBuf,
         runtime: Handle,
@@ -384,75 +295,81 @@ impl HostBridge {
             channel,
             support_dir,
             runtime,
-            PROGRESS_ACK_STALL_TIMEOUT,
+            operation::PROGRESS_ACK_STALL_TIMEOUT,
         )
+        .await
     }
 
-    fn attach_with_progress_stall_timeout(
+    async fn attach_with_progress_stall_timeout(
         channel: HostChannel,
         support_dir: PathBuf,
         runtime: Handle,
         progress_ack_stall_timeout: Duration,
     ) -> Result<Self, String> {
-        let identity = crate::identity::load(&support_dir)?;
         let profile_path = support_dir.join("hosts.json");
-        let saved = SavedHosts::load(&profile_path).map_err(error)?;
+        let (identity, saved) = tokio::task::spawn_blocking({
+            let support_dir = support_dir.clone();
+            let profile_path = profile_path.clone();
+            move || {
+                std::fs::create_dir_all(&support_dir).map_err(error)?;
+                let identity = crate::identity::load(&support_dir)?;
+                let saved = SavedHosts::load(&profile_path).map_err(error)?;
+                Ok::<_, String>((identity, saved))
+            }
+        })
+        .await
+        .map_err(error)??;
+        let journal = PendingOperationJournal::open(support_dir.join("pending-operations.sqlite3"))
+            .await
+            .map_err(error)?;
         let profiles = saved
             .hosts()
             .map(|host| (host.root_id().to_owned(), host.clone()))
             .collect();
-        let bridge = Bridge {
-            state: Arc::new(Mutex::new(State {
+        let bridge = Arc::new(Bridge {
+            state: Mutex::new(State {
                 profiles,
                 ..State::default()
-            })),
+            }),
+            fleet: FleetRouter::new(journal.clone()),
+            operations: Operations::new(journal, progress_ack_stall_timeout),
             peer_id: identity.public_key().to_string().into(),
-            identity: Arc::new(identity),
+            identity,
             saved: Arc::new(SyncMutex::new(saved)),
             profile_path,
             profile_edits: Default::default(),
             pending_uri: Default::default(),
             runtime,
             channel: channel.clone(),
-            snapshot_revision: Arc::new(AtomicU64::new(0)),
+            snapshot_revision: AtomicU64::new(0),
             shutdown: CancellationToken::new(),
-            progress_ack_stall_timeout,
-        };
+            tasks: TaskTracker::new(),
+        });
         for &name in ALLOWED_HOST_CALLS {
             let bridge = bridge.clone();
-            channel.handle(name, move |mut call: HostCall| {
-                let data = call.take_data();
-                let bridge = bridge.clone();
-                bridge.runtime.clone().spawn(async move {
-                    if name == "ios.subscribe" {
-                        let caller = call.sender();
-                        let opened = tokio::select! {
-                            biased;
-                            _ = caller.closed() => return,
-                            result = tokio::time::timeout(
-                                Duration::from_secs(30),
-                                bridge.open_subscription(data, caller.clone()),
-                            ) => result.unwrap_or_else(|_| Err("Host subscription setup timed out".into())),
-                        };
-                        match opened {
-                            Ok((root, id, generation, start)) => {
-                                call.reply(Ok(
-                                    json!({ "rootId": root, "subscriptionId": id, "generation": generation }),
-                                ));
-                                let _ = start.send(());
-                            }
-                            Err(err) => call.reply(Err(err)),
-                        }
-                    } else if name == "ios.hostMutate" {
-                        let result = bridge.mutate(data, Some(&call)).await;
-                        call.reply(result);
-                    } else {
-                        call.reply(bridge.dispatch(name, data).await);
-                    }
-                });
+            channel.handle(name, move |call| {
+                bridge
+                    .tasks
+                    .spawn_on(bridge.clone().handle(name, call), &bridge.runtime);
             });
         }
         Ok(Self { bridge })
+    }
+
+    pub async fn close(self) -> Result<(), String> {
+        self.stop();
+        self.bridge.tasks.wait().await;
+        self.bridge.operations.close().await
+    }
+
+    fn stop(&self) {
+        if !self.bridge.shutdown.is_cancelled() {
+            for name in ALLOWED_HOST_CALLS {
+                self.bridge.channel.remove_handler(name);
+            }
+            self.bridge.shutdown.cancel();
+            self.bridge.tasks.close();
+        }
     }
 
     pub fn queue_pairing_uri(&self, uri: String) {
@@ -464,25 +381,61 @@ impl HostBridge {
 
 impl Drop for HostBridge {
     fn drop(&mut self) {
-        self.bridge.shutdown.cancel();
-        for name in ALLOWED_HOST_CALLS {
-            self.bridge.channel.remove_handler(name);
-        }
-        let state = self.bridge.state.clone();
-        self.bridge.runtime.spawn(async move {
-            let mut state = state.lock().await;
-            state.cancel_pairing();
-            for admission in std::mem::take(&mut state.admissions).into_values() {
-                if let Admission::Connecting(attempt) = admission {
-                    attempt.cancel.cancel();
-                }
-            }
-            state.connections.clear();
-        });
+        self.stop();
     }
 }
 
 impl Bridge {
+    async fn handle(self: Arc<Self>, name: &str, mut call: HostCall) {
+        let data = call.take_data();
+        if name == "ios.hostMutate" {
+            if self.shutdown.is_cancelled() {
+                call.reply(Err("iOS Host bridge is closing".into()));
+                return;
+            }
+            let caller = call.sender();
+            // Retiring the bridge releases progress backpressure. A caller still
+            // listening can receive the terminal result of its admitted write.
+            let abandoned = async {
+                self.shutdown.cancelled().await;
+                caller.closed().await;
+            };
+            tokio::select! {
+                biased;
+                () = abandoned => {},
+                result = self.mutate(data, Some(&call)) => call.reply(result),
+            }
+            return;
+        }
+
+        self.shutdown
+            .run_until_cancelled(async {
+                if name != "ios.subscribe" {
+                    call.reply(self.dispatch(name, data).await);
+                    return;
+                }
+                let caller = call.sender();
+                let opened = tokio::select! {
+                    biased;
+                    _ = caller.closed() => return,
+                    result = tokio::time::timeout(
+                        Duration::from_secs(30),
+                        self.open_subscription(data, caller.clone()),
+                    ) => result.unwrap_or_else(|_| Err("Host subscription setup timed out".into())),
+                };
+                match opened {
+                    Ok((root, id, generation, start)) => {
+                        call.reply(Ok(json!({
+                            "rootId": root, "subscriptionId": id, "generation": generation,
+                        })));
+                        let _ = start.send(());
+                    }
+                    Err(err) => call.reply(Err(err)),
+                }
+            })
+            .await;
+    }
+
     fn emit(&self, event: &str, data: Value) {
         self.channel
             .send(event, data)
@@ -549,23 +502,15 @@ impl Bridge {
                     })
                 }),
         );
-        let active = state
-            .latest_connection()
-            .map(|(root, _)| &connections[root]["connection"]);
         json!({
             "revision": self.snapshot_revision.fetch_add(1, Ordering::Relaxed) + 1,
             "devicePeerId": self.peer_id,
             "hosts": hosts,
-            "active": active,
             "connections": connections,
-            "filter": match &state.filter {
-                Some(root) => json!({"kind": "single_computer", "root_id": root}),
-                None => json!({"kind": "all_computers"}),
-            },
         })
     }
 
-    async fn dispatch(&self, name: &str, data: Value) -> Result<Value, String> {
+    async fn dispatch(self: &Arc<Self>, name: &str, data: Value) -> Result<Value, String> {
         match name {
             "ios.bootstrap" => {
                 let mut snapshot = self.snapshot(&*self.state.lock().await);
@@ -581,39 +526,41 @@ impl Bridge {
                 .map(|outcome| json!(outcome)),
             "ios.cancelPairing" => {
                 let mut state = self.state.lock().await;
-                if let Some(root) = optional_root(&data)? {
-                    if matches!(state.admissions.get(root), Some(Admission::Connecting(_))) {
-                        state.clear_admission(root);
+                if let Some(root) = decode::<Option<RootId>>(data["rootId"].clone())? {
+                    if matches!(
+                        state.admissions.get(root.as_str()),
+                        Some(Admission::Connecting(_))
+                    ) {
+                        state.clear_admission(root.as_str());
                         self.emit("ios.hostState", self.snapshot(&state));
                     }
-                } else if state.pairing.is_some() {
-                    if state.redeeming.is_empty() {
-                        state.cancel_pairing();
-                    }
-                } else if let Some(root) = state.manual.take() {
-                    state.clear_admission(&root);
-                    self.emit("ios.hostState", self.snapshot(&state));
+                } else if state.redeeming.is_empty() {
+                    state.cancel_pairing();
                 }
                 Ok(Value::Null)
             }
             "ios.connectHost" => self.connect(decode(data)?).await,
             "ios.connectWebSocket" => self.direct(decode(data)?).await,
-            "ios.disconnectHost" => self.disconnect(optional_root(&data)?).await,
+            "ios.disconnectHost" => {
+                let Root { root_id } = decode(data)?;
+                self.disconnect(&root_id).await
+            }
             "ios.removeHost" => {
                 let Root { root_id } = decode(data)?;
-                self.remove(root_id).await
+                self.remove(&root_id).await
             }
             "ios.networkChange" => {
-                let calls: Vec<_> = self
-                    .state
-                    .lock()
-                    .await
-                    .connections
-                    .values()
-                    .map(|active| active.calls.clone())
-                    .collect();
-                for active in calls {
-                    active.network_change().await;
+                let calls = {
+                    let _state = self.state.lock().await;
+                    self.fleet
+                        .roots()
+                        .iter()
+                        .map(|root| self.fleet.remote_calls(root))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(error)?
+                };
+                for calls in calls {
+                    calls.network_change().await;
                 }
                 Ok(Value::Null)
             }
@@ -621,16 +568,6 @@ impl Bridge {
                 .rename(decode(data)?)
                 .await
                 .map(|outcome| json!(outcome)),
-            "ios.setFilter" => {
-                let filter = &data["filter"];
-                let mut state = self.state.lock().await;
-                state.filter = match filter["kind"].as_str() {
-                    Some("all_computers") => None,
-                    Some("single_computer") => Some(field(filter, "root_id")?.to_owned()),
-                    _ => return Err("invalid Host filter".into()),
-                };
-                Ok(self.snapshot(&state))
-            }
             "ios.hostQuery" => {
                 let rpc = read_only_rpc(data)?;
                 let (root, id, calls) = self.calls(&rpc).await?;
@@ -638,28 +575,10 @@ impl Bridge {
                     .query(&rpc.endpoint, &rpc.method, rpc.input)
                     .await
                     .map_err(error)?;
-                self.check_active(&root, id).await?;
+                self.check_active(root.as_str(), id).await?;
                 Ok(json!({"value": value}))
             }
-            "ios.ackMutationProgress" => {
-                let ProgressAck {
-                    delivery_id,
-                    sequence,
-                } = decode(data)?;
-                // JS receives events in order, but its ACK tasks can run out of order.
-                if let Some(window) = self.state.lock().await.mutation_progress.get(&delivery_id)
-                    && sequence <= window.sent
-                {
-                    window.acknowledged.send_if_modified(|acknowledged| {
-                        if sequence <= *acknowledged {
-                            return false;
-                        }
-                        *acknowledged = sequence;
-                        true
-                    });
-                }
-                Ok(Value::Null)
-            }
+            "ios.ackMutationProgress" => self.operations.acknowledge(data),
             "ios.unsubscribe" => {
                 let SubscriptionHandle {
                     root_id,
@@ -667,17 +586,20 @@ impl Bridge {
                     generation,
                 } = decode(data)?;
                 let mut state = self.state.lock().await;
-                let task = state.connections.get_mut(&root_id).and_then(|host| {
-                    if host
-                        .subscriptions
-                        .get(&subscription_id)
-                        .is_some_and(|(id, _)| *id == generation)
-                    {
-                        host.subscriptions.remove(&subscription_id)
-                    } else {
-                        None
-                    }
-                });
+                let task = state
+                    .connections
+                    .get_mut(root_id.as_str())
+                    .and_then(|host| {
+                        if host
+                            .subscriptions
+                            .get(&subscription_id)
+                            .is_some_and(|(id, _)| *id == generation)
+                        {
+                            host.subscriptions.remove(&subscription_id)
+                        } else {
+                            None
+                        }
+                    });
                 if let Some((_, task)) = &task {
                     task.abort();
                 }
@@ -685,99 +607,6 @@ impl Bridge {
             }
             _ => unreachable!("registered iOS Host call"),
         }
-    }
-
-    async fn mutate(&self, mut data: Value, caller: Option<&HostCall>) -> Result<Value, String> {
-        // Do not feed a credential to serde's diagnostics or the Host's JSON input.
-        let secret = match data.as_object_mut().and_then(|data| data.remove("secret")) {
-            Some(Value::String(secret)) => Some(secret),
-            None | Some(Value::Null) => None,
-            Some(_) => return Err("secret must be UTF-8 text".into()),
-        };
-        let rpc: Rpc = decode(data)?;
-        let attachments = credential_attachments(&rpc, secret)?;
-        if rpc.root_id.is_some() && rpc.generation.is_none() {
-            return Err("root-scoped mutations require a connection generation".into());
-        }
-        let (root, id, calls, receipt_scope, progress) = {
-            let mut state = self.state.lock().await;
-            let (root, host) = Self::target(&state, &rpc)?;
-            let retired = host.retired.clone();
-            let (root, id, calls, receipt_scope) = (
-                root.clone(),
-                host.id,
-                host.calls.clone(),
-                host.receipt_scope.clone(),
-            );
-            let progress = caller
-                .filter(|call| !call.is_post())
-                .zip(rpc.progress_id.as_deref())
-                .map(|(caller, progress_id)| {
-                    let delivery_id = state.next_generation();
-                    let (acknowledged, ack) = watch::channel(0);
-                    state.mutation_progress.insert(
-                        delivery_id,
-                        ProgressWindow {
-                            sent: 0,
-                            acknowledged,
-                        },
-                    );
-                    MutationProgress {
-                        sender: caller.sender(),
-                        progress_id,
-                        delivery_id,
-                        retired,
-                        ack,
-                        stalled: AtomicBool::new(false),
-                    }
-                });
-            (root, id, calls, receipt_scope, progress)
-        };
-        let result = calls
-            .mutate_with_progress(
-                &rpc.endpoint,
-                &rpc.method,
-                rpc.input,
-                attachments,
-                |value| {
-                    let progress = progress.as_ref();
-                    let root = root.as_str();
-                    async move {
-                        if let Some(progress) = progress {
-                            progress.emit(self, root, id, value).await;
-                        }
-                    }
-                },
-            )
-            .await;
-        if let Some(progress) = progress {
-            self.state
-                .lock()
-                .await
-                .mutation_progress
-                .remove(&progress.delivery_id);
-        }
-        if let Err(
-            RemoteClientError::MutationUncertain { reference, .. }
-            | RemoteClientError::MutationCleanupUnconfirmed { reference, .. },
-        ) = &result
-            && let Some(scope) = receipt_scope
-        {
-            self.register_uncertain(id, scope, reference.clone()).await;
-        }
-        let value = match result {
-            Err(RemoteClientError::MutationCleanup {
-                reference, result, ..
-            }) => {
-                log::warn!(
-                    "remote Host mutation cleanup failed (operation {})",
-                    reference["operation"]
-                );
-                result.map_err(error)?
-            }
-            result => result.map_err(error)?,
-        };
-        Ok(json!({"value": value}))
     }
 
     async fn new_pairing(&self) -> (u64, CancellationToken) {
@@ -865,7 +694,7 @@ impl Bridge {
     }
 
     async fn confirm(
-        &self,
+        self: &Arc<Self>,
         Confirm {
             pairing_id,
             sas,
@@ -930,7 +759,7 @@ impl Bridge {
     }
 
     async fn confirm_pairing(
-        &self,
+        self: &Arc<Self>,
         pending: Pending,
         id: u64,
         cancel: &CancellationToken,
@@ -999,22 +828,19 @@ impl Bridge {
             .map_err(error)
     }
 
-    async fn disconnect(&self, root: Option<&str>) -> Result<Value, String> {
+    async fn disconnect(&self, root_id: &RootId) -> Result<Value, String> {
         let _edit = self.profile_edits.lock().await;
-        let (root, profile) = {
+        let root = root_id.as_str();
+        let profile = {
             let state = self.state.lock().await;
-            let Some(root) = root
-                .map(str::to_owned)
-                .or_else(|| state.latest_connection().map(|(root, _)| root.clone()))
-            else {
-                return Ok(self.snapshot(&state));
-            };
-            let profile = state
+            if !state.knows_root(root) {
+                return Err(error(RemoteClientError::UnknownRoot(root_id.clone())));
+            }
+            state
                 .profiles
-                .get(&root)
+                .get(root)
                 .filter(|profile| !profile.reconnect_paused())
-                .cloned();
-            (root, profile)
+                .cloned()
         };
         let profile = if let Some(mut profile) = profile {
             profile.set_reconnect_paused(true);
@@ -1025,7 +851,7 @@ impl Bridge {
         };
         let mut state = self.state.lock().await;
         if let Some(profile) = profile {
-            state.profiles.insert(root.clone(), profile);
+            state.profiles.insert(root.to_owned(), profile);
         }
         for redeem in state
             .redeeming
@@ -1034,15 +860,15 @@ impl Bridge {
         {
             redeem.pause_on_save = true;
         }
-        state.clear_admission(&root);
-        state.remove_connection(&root);
+        state.clear_admission(root);
+        self.remove_connection(&mut state, root_id);
         let snapshot = self.snapshot(&state);
         self.emit("ios.hostState", snapshot.clone());
         Ok(snapshot)
     }
 
-    async fn connect(&self, request: ConnectHost) -> Result<Value, String> {
-        let root = &request.root_id;
+    async fn connect(self: &Arc<Self>, request: ConnectHost) -> Result<Value, String> {
+        let root = request.root_id.as_str();
         let supplied = match (request.relay_url, request.relay_token) {
             (None, None) => None,
             (Some(url), Some(token)) => Some(Arc::new(RelayCredential { url, token })),
@@ -1075,7 +901,7 @@ impl Bridge {
                 profile.set_reconnect_paused(false);
                 self.persist_profile(&profile).await?;
                 let mut state = self.state.lock().await;
-                state.profiles.insert(root.clone(), profile.clone());
+                state.profiles.insert(root.to_owned(), profile.clone());
                 state
             } else {
                 state
@@ -1106,16 +932,12 @@ impl Bridge {
         result
     }
 
-    async fn direct(&self, direct: Direct) -> Result<Value, String> {
-        let root = direct.root_id.trim();
-        if root.is_empty() {
-            return Err("missing rootId".into());
-        }
+    async fn direct(self: &Arc<Self>, direct: Direct) -> Result<Value, String> {
+        let root = direct.root_id.as_str();
         let cancel = CancellationToken::new();
         let id = {
             let mut state = self.state.lock().await;
             let id = state.start_admission(root, cancel.clone());
-            state.manual = Some(root.into());
             self.emit("ios.hostState", self.snapshot(&state));
             id
         };
@@ -1179,7 +1001,7 @@ impl Bridge {
             .lock()
             .await
             .profiles
-            .get(&root_id)
+            .get(root_id.as_str())
             .cloned()
             .ok_or("unknown paired Host")?;
         if let Err(reason) = profile.set_host_name(&host_name) {
@@ -1190,25 +1012,28 @@ impl Bridge {
         }
         self.persist_profile(&profile).await?;
         let mut state = self.state.lock().await;
-        state.profiles.insert(root_id, profile);
+        state.profiles.insert(root_id.to_string(), profile);
         let snapshot = self.snapshot(&state);
         self.emit("ios.hostState", snapshot.clone());
         Ok(NameEditOutcome::Saved { snapshot })
     }
 
-    async fn remove(&self, root: String) -> Result<Value, String> {
+    async fn remove(&self, root_id: &RootId) -> Result<Value, String> {
         let _edit = self.profile_edits.lock().await;
         let saved = self.saved.clone();
-        let key = root.clone();
+        let root = root_id.as_str();
+        if !self.state.lock().await.knows_root(root) {
+            return Err(error(RemoteClientError::UnknownRoot(root_id.clone())));
+        }
+        let key = root.to_owned();
         tokio::task::spawn_blocking(move || saved.lock().expect("saved Host lock").remove(&key))
             .await
             .map_err(error)?
             .map_err(error)?;
         let mut state = self.state.lock().await;
         state.redeeming.retain(|_, redeem| redeem.root != root);
-        state.profiles.remove(&root);
-        state.credentials.remove(&root);
-        state.uncertain.retain(|scope, _| scope.root != root);
+        state.profiles.remove(root);
+        state.credentials.remove(root);
         if state
             .pending
             .as_ref()
@@ -1216,55 +1041,40 @@ impl Bridge {
         {
             state.cancel_pairing();
         }
-        state.clear_admission(&root);
-        state.remove_connection(&root);
-        if state.filter.as_deref() == Some(&root) {
-            state.filter = None;
-        }
+        state.clear_admission(root);
+        self.remove_connection(&mut state, root_id);
         Ok(self.snapshot(&state))
     }
 
     async fn install(
-        &self,
+        self: &Arc<Self>,
         id: u64,
         connection: RemoteHostConnection,
         transport: &str,
         credential: Option<Arc<RelayCredential>>,
     ) -> Result<Value, String> {
         let retired = self.shutdown.child_token();
+        let calls = connection.call_handle();
+        let root_id = connection.root_id().parse::<RootId>().map_err(error)?;
+        let root = root_id.as_str();
         let endpoints = connection.endpoint_names();
-        let (snapshot, reconcile) = {
+        let can_recover = endpoints.iter().any(|endpoint| endpoint == "receipts");
+        let snapshot = {
             let mut state = self.state.lock().await;
-            let root = connection.root_id();
-            if !matches!(state.admissions.get(root), Some(Admission::Connecting(attempt)) if attempt.id == id && !attempt.cancel.is_cancelled())
+            if retired.is_cancelled()
+                || !matches!(state.admissions.get(root), Some(Admission::Connecting(attempt)) if attempt.id == id && !attempt.cancel.is_cancelled())
             {
                 return Err("connection was superseded".into());
             }
+            self.fleet
+                .register(root_id.clone(), Arc::new(calls.clone()))
+                .map_err(error)?;
             state.clear_admission(root);
             if let Some(credential) = credential {
                 state.credentials.insert(root.into(), credential);
             }
-            let receipt_scope =
-                if transport == "quic" && endpoints.iter().any(|endpoint| endpoint == "receipts") {
-                    state
-                        .profiles
-                        .get(connection.root_id())
-                        .map(|profile| ReceiptScope {
-                            root: profile.root_id().to_owned(),
-                            host_peer_id: profile.host_peer_id().to_owned(),
-                        })
-                } else {
-                    None
-                };
-            let reconcile = receipt_scope.as_ref().and_then(|scope| {
-                Some((
-                    scope.clone(),
-                    state.uncertain.get(scope)?.clone(),
-                    connection.call_handle(),
-                ))
-            });
             let info = json!({
-                "rootId": connection.root_id(), "epoch": connection.epoch(),
+                "rootId": root_id, "epoch": connection.epoch(),
                 "session": connection.session(), "generation": id, "endpoints": endpoints,
                 "pathSummary": path_summary(connection.path_summary()), "transport": transport,
             });
@@ -1272,110 +1082,43 @@ impl Bridge {
                 root.into(),
                 ActiveHost {
                     id,
-                    calls: connection.call_handle(),
-                    receipt_scope,
                     retired: retired.clone(),
                     subscriptions: BTreeMap::new(),
                     info,
                 },
             );
-            (self.snapshot(&state), reconcile)
+            self.snapshot(&state)
         };
         let bridge = self.clone();
-        self.runtime.spawn(async move {
-            bridge.monitor(id, connection, retired).await;
-        });
-        if let Some((scope, references, calls)) = reconcile {
-            let bridge = self.clone();
-            self.runtime.spawn(async move {
-                bridge.reconcile(id, scope, references, calls).await;
-            });
+        let monitor_retired = retired.clone();
+        let monitor_root = root_id.clone();
+        self.tasks.spawn_on(
+            async move {
+                bridge
+                    .monitor(monitor_root, id, connection, monitor_retired)
+                    .await;
+            },
+            &self.runtime,
+        );
+        if can_recover {
+            self.start_reconciliation(root_id, id, retired, calls);
         }
         Ok(snapshot)
     }
 
-    async fn register_uncertain(&self, id: u64, scope: ReceiptScope, reference: Value) {
-        let late = {
-            let mut state = self.state.lock().await;
-            if state
-                .profiles
-                .get(&scope.root)
-                .is_some_and(|profile| profile.host_peer_id() == scope.host_peer_id)
-            {
-                state
-                    .uncertain
-                    .entry(scope.clone())
-                    .or_default()
-                    .push(reference.clone());
-                state
-                    .connections
-                    .get(&scope.root)
-                    .filter(|active| {
-                        active.id != id && active.receipt_scope.as_ref() == Some(&scope)
-                    })
-                    .map(|active| (active.id, active.calls.clone()))
-            } else {
-                None
-            }
-        };
-        if let Some((active, calls)) = late {
-            let bridge = self.clone();
-            self.runtime.spawn(async move {
-                bridge
-                    .reconcile(active, scope, vec![reference], calls)
-                    .await;
-            });
-        }
-    }
-
-    async fn reconcile(
-        &self,
-        id: u64,
-        scope: ReceiptScope,
-        references: Vec<Value>,
-        calls: RemoteCallHandle,
-    ) {
-        let mut settled = 0;
-        for reference in references {
-            if self.check_active(&scope.root, id).await.is_err() {
-                return;
-            }
-            match calls.query("receipts", "read", reference.clone()).await {
-                Ok(reply) if terminal_receipt(&reference, &reply) => {
-                    settled += 1;
-                    let mut state = self.state.lock().await;
-                    if let Some(refs) = state.uncertain.get_mut(&scope) {
-                        refs.retain(|item| *item != reference);
-                        if refs.is_empty() {
-                            state.uncertain.remove(&scope);
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    log::warn!("read remote operation receipt: {err}");
-                }
-            }
-        }
-        let state = self.state.lock().await;
-        if let Some(active) = state.current(&scope.root, id) {
-            let pending = state.uncertain.get(&scope).map_or(0, Vec::len);
-            self.emit(
-                "ios.operationRecovery",
-                json!({
-                    "rootId": scope.root, "session": active.info["session"], "settled": settled, "pending": pending
-                }),
-            );
-        }
+    fn remove_connection(&self, state: &mut State, root_id: &RootId) {
+        self.fleet.unregister(root_id);
+        state.connections.remove(root_id.as_str());
     }
 
     async fn monitor(
         &self,
+        root_id: RootId,
         id: u64,
         mut connection: RemoteHostConnection,
         retired: CancellationToken,
     ) {
-        let root = connection.root_id().to_owned();
+        let root = root_id.as_str();
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         {
             let calls = connection.call_handle();
@@ -1389,20 +1132,20 @@ impl Bridge {
                     }
                     disconnected = &mut disconnected => {
                         let mut state = self.state.lock().await;
-                        if state.current(&root, id).is_some() {
-                            state.remove_connection(&root);
+                        if state.current(root, id).is_some() {
+                            self.remove_connection(&mut state, &root_id);
                             let error = disconnected.err();
                             if let Some(cause) = &error
-                                && state.profiles.contains_key(&root)
+                                && state.profiles.contains_key(root)
                             {
-                                state.admissions.entry(root.clone()).or_insert_with(|| Admission::Error {
+                                state.admissions.entry(root.to_owned()).or_insert_with(|| Admission::Error {
                                     reason: cause.to_string(),
                                     can_retry: retryable(cause),
                                 });
                             }
                             let mut snapshot = self.snapshot(&state);
                             if let Some(error) = error
-                                && state.profiles.contains_key(&root)
+                                && state.profiles.contains_key(root)
                             {
                                 snapshot["disconnectedRootId"] = json!(root);
                                 snapshot["disconnectReason"] = json!(error.to_string());
@@ -1414,7 +1157,7 @@ impl Bridge {
                     _ = interval.tick() => {
                         let path = path_summary(calls.path_summary());
                         let mut state = self.state.lock().await;
-                        if let Some(active) = state.connections.get_mut(&root).filter(|active| active.id == id)
+                        if let Some(active) = state.connections.get_mut(root).filter(|active| active.id == id)
                             && active.info["pathSummary"] != path
                         {
                             active.info["pathSummary"] = path.clone();
@@ -1422,6 +1165,12 @@ impl Bridge {
                         }
                     }
                 }
+            }
+        }
+        {
+            let mut state = self.state.lock().await;
+            if state.current(root, id).is_some() {
+                self.remove_connection(&mut state, &root_id);
             }
         }
         match tokio::time::timeout(Duration::from_secs(3), connection.close()).await {
@@ -1433,36 +1182,30 @@ impl Bridge {
 
     async fn calls(&self, rpc: &Rpc) -> Result<(RootId, u64, RemoteCallHandle), String> {
         let state = self.state.lock().await;
-        let (root, active) = Self::target(&state, rpc)?;
-        Ok((root.clone(), active.id, active.calls.clone()))
+        let active = Self::target(&state, rpc)?;
+        let calls = self.fleet.remote_calls(&rpc.root_id).map_err(error)?;
+        Ok((rpc.root_id.clone(), active.id, calls))
     }
 
-    fn target<'a>(state: &'a State, rpc: &Rpc) -> Result<(&'a RootId, &'a ActiveHost), String> {
-        // Without an explicit root, require the selected anchor as before.
-        // Explicit-root callers can independently pin a connection generation.
-        let target = match &rpc.root_id {
-            Some(root) => state.connections.get_key_value(root),
-            None => state.latest_connection().filter(|(_, active)| {
-                rpc.anchor_session
-                    .as_ref()
-                    .is_some_and(|session| active.info["session"] == *session)
-            }),
-        };
-        target
-            .filter(|(_, active)| {
-                rpc.anchor_session
-                    .as_ref()
-                    .is_none_or(|session| active.info["session"] == *session)
-                    && rpc
-                        .generation
-                        .is_none_or(|generation| generation == active.id)
-            })
-            .ok_or_else(|| match &rpc.root_id {
-                Some(root) if !state.connections.contains_key(root) => {
-                    "remote Host is not connected".to_owned()
-                }
-                _ => "remote Host anchor no longer matches UI".to_owned(),
-            })
+    fn target<'a>(state: &'a State, rpc: &Rpc) -> Result<&'a ActiveHost, String> {
+        let active = state.connections.get(rpc.root_id.as_str()).ok_or_else(|| {
+            if state.knows_root(rpc.root_id.as_str()) {
+                format!("remote Host '{}' is not connected", rpc.root_id)
+            } else {
+                error(RemoteClientError::UnknownRoot(rpc.root_id.clone()))
+            }
+        })?;
+        if rpc
+            .anchor_session
+            .as_ref()
+            .is_some_and(|session| active.info["session"] != *session)
+            || rpc
+                .generation
+                .is_some_and(|generation| generation != active.id)
+        {
+            return Err("remote Host anchor no longer matches UI".into());
+        }
+        Ok(active)
     }
 
     async fn check_active(&self, root: &str, id: u64) -> Result<(), String> {
@@ -1474,7 +1217,7 @@ impl Bridge {
     }
 
     async fn open_subscription(
-        &self,
+        self: &Arc<Self>,
         data: Value,
         caller: HostSender,
     ) -> Result<(RootId, String, u64, oneshot::Sender<()>), String> {
@@ -1486,7 +1229,7 @@ impl Bridge {
             .await
             .map_err(error)?;
         let mut state = self.state.lock().await;
-        if state.current(&root, active).is_none() {
+        if state.current(root.as_str(), active).is_none() {
             return Err("remote Host changed during subscription setup".into());
         }
         let generation = state.next_generation();
@@ -1521,7 +1264,7 @@ impl Bridge {
                 }
             };
             let mut state = bridge.state.lock().await;
-            if let Some(host) = state.connections.get_mut(&host_root)
+            if let Some(host) = state.connections.get_mut(host_root.as_str())
                 && host.subscriptions.get(&key).is_some_and(|(current, _)| *current == generation)
             {
                 host.subscriptions.remove(&key);
@@ -1537,7 +1280,7 @@ impl Bridge {
         });
         let host = state
             .connections
-            .get_mut(&root)
+            .get_mut(root.as_str())
             .expect("matched active Host");
         if let Some((_, replaced)) = host
             .subscriptions
@@ -1546,14 +1289,6 @@ impl Bridge {
             replaced.abort();
         }
         Ok((root, id, generation, start))
-    }
-}
-
-fn optional_root(data: &Value) -> Result<Option<&str>, String> {
-    match data.get("rootId") {
-        Some(Value::String(root)) => Ok(Some(root)),
-        None | Some(Value::Null) => Ok(None),
-        _ => Err("invalid rootId".into()),
     }
 }
 
@@ -1578,52 +1313,6 @@ fn read_only_rpc(data: Value) -> Result<Rpc, String> {
     Ok(rpc)
 }
 
-fn credential_attachments(rpc: &Rpc, secret: Option<String>) -> Result<Attachments, String> {
-    if contains_secret(&rpc.input) {
-        return Err("secret belongs in the request attachment, not JSON input".into());
-    }
-    let operation = (rpc.endpoint.as_str(), rpc.method.as_str());
-    if matches!(
-        operation,
-        (
-            "settings",
-            "saveCredential" | "saveUsageCredential" | "updateNetwork"
-        ) | ("web", "saveKey")
-    ) && !rpc.input.is_object()
-    {
-        return Err("credential mutation input must be a JSON object".into());
-    }
-    let required = match operation {
-        ("settings", "saveCredential" | "saveUsageCredential") | ("web", "saveKey") => true,
-        ("settings", "updateNetwork") => {
-            match rpc.input.get("credential").and_then(Value::as_str) {
-                Some("replace") => true,
-                Some("keep" | "delete") => false,
-                _ => return Err("settings network credential action is invalid".into()),
-            }
-        }
-        _ => false,
-    };
-    match (required, secret) {
-        (true, Some(secret)) => Ok(Attachments::from([(
-            "secret".into(),
-            ReadResource::utf8(secret),
-        )])),
-        (false, None) => Ok(Attachments::new()),
-        (true, None) => Err("this mutation requires a secret attachment".into()),
-        (false, Some(_)) => Err("this mutation does not accept a secret attachment".into()),
-    }
-}
-
-fn terminal_receipt(reference: &Value, reply: &Value) -> bool {
-    reply.get("reference") == Some(reference)
-        && reply["receipt"]["kind"] == "recorded"
-        && matches!(
-            reply["receipt"]["outcome"]["kind"].as_str(),
-            Some("returned" | "not_executed")
-        )
-}
-
 fn path_summary(path: Option<maka_remote_client::PathSummary>) -> Value {
     match path {
         Some(path) => {
@@ -1635,10 +1324,6 @@ fn path_summary(path: Option<maka_remote_client::PathSummary>) -> Value {
 
 fn decode<T: serde::de::DeserializeOwned>(data: Value) -> Result<T, String> {
     serde_json::from_value(data).map_err(error)
-}
-
-fn field<'a>(data: &'a Value, key: &str) -> Result<&'a str, String> {
-    data[key].as_str().ok_or_else(|| format!("missing {key}"))
 }
 
 fn retryable(cause: &RemoteClientError) -> bool {
@@ -1653,820 +1338,4 @@ fn error(error: impl std::fmt::Display) -> String {
 }
 
 #[cfg(all(test, not(target_os = "ios")))]
-mod tests {
-    use super::*;
-    use futures_util::{SinkExt, StreamExt};
-    use tokio::net::TcpListener;
-    use tokio_tungstenite::{accept_async, tungstenite::Message};
-    use uuid::Uuid;
-
-    async fn open_anchor(
-        listener: &TcpListener,
-    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut finalizing = accept_async(socket).await.unwrap();
-        let finalize = read_frame(&mut finalizing).await;
-        assert_eq!(finalize["request"]["kind"], "finalize_access_for_root");
-        send_frame(
-            &mut finalizing,
-            json!({"kind":"finalized","value":{"Ok":null}}),
-        )
-        .await;
-
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut ws = accept_async(socket).await.unwrap();
-        let open = read_frame(&mut ws).await;
-        assert_eq!(open["request"]["kind"], "connect");
-        assert_eq!(open["client_instance"], finalize["client_instance"]);
-        ws
-    }
-
-    fn input(listener: &TcpListener) -> Value {
-        json!({"endpoint": format!("ws://{}/runtime-host", listener.local_addr().unwrap()),
-               "bearer":"fixture", "rootId":"root", "clientInstance":"test"})
-    }
-
-    #[tokio::test]
-    async fn reserved_secret_fields_and_non_object_credential_inputs_fail_before_host_lookup() {
-        let dir = tempfile::tempdir().unwrap();
-        let attached =
-            HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current()).unwrap();
-        let bridge = &attached.bridge;
-        for input in [
-            json!({"nested":{"secret":"not-on-wire"}}),
-            json!({"nested":[{"secret":null}]}),
-        ] {
-            for call in ["ios.hostQuery", "ios.subscribe", "ios.hostMutate"] {
-                let args = json!({"endpoint":"web","method":"saveKey","input":input});
-                let error = if call == "ios.subscribe" {
-                    bridge
-                        .open_subscription(args, HostSender::default())
-                        .await
-                        .unwrap_err()
-                } else if call == "ios.hostMutate" {
-                    bridge.mutate(args, None).await.unwrap_err()
-                } else {
-                    bridge.dispatch(call, args).await.unwrap_err()
-                };
-                assert!(error.contains("secret"), "{error}");
-            }
-        }
-        for (endpoint, method) in [
-            ("web", "saveKey"),
-            ("settings", "saveCredential"),
-            ("settings", "saveUsageCredential"),
-            ("settings", "updateNetwork"),
-        ] {
-            let error = bridge
-                .mutate(
-                    json!({
-                        "endpoint":endpoint, "method":method, "input":[], "secret":"attachment"
-                    }),
-                    None,
-                )
-                .await
-                .unwrap_err();
-            assert!(error.contains("must be a JSON object"), "{error}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_redeemed_profile_waiting_to_save_survives_disconnect_but_not_remove() {
-        for unpair in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let attached =
-                HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current())
-                    .unwrap();
-            let bridge = &attached.bridge;
-            let profile: HostProfile = serde_json::from_value(json!({
-                "rootId":"root", "hostName":"Paired Host", "hostPeerId":bridge.peer_id,
-                "relays":[], "directEndpoints":[],
-            }))
-            .unwrap();
-            let cancel = CancellationToken::new();
-            let id = {
-                let mut state = bridge.state.lock().await;
-                let id = state.start_admission("root", cancel.clone());
-                state.redeeming.insert(
-                    id,
-                    Redeeming {
-                        root: "root".into(),
-                        pause_on_save: false,
-                    },
-                );
-                id
-            };
-            let edit = bridge.profile_edits.lock().await;
-            let action = bridge.dispatch(
-                if unpair {
-                    "ios.removeHost"
-                } else {
-                    "ios.disconnectHost"
-                },
-                json!({"rootId":"root"}),
-            );
-            tokio::pin!(action);
-            assert!(futures_util::poll!(&mut action).is_pending());
-            // This is the post-redeem path: the invite is spent and a profile is ready.
-            let save = bridge.save_redeemed(id, profile, None);
-            tokio::pin!(save);
-            assert!(futures_util::poll!(&mut save).is_pending());
-            drop(edit);
-            action.await.unwrap();
-            if unpair {
-                assert!(save.await.unwrap_err().contains("removed"));
-            } else {
-                save.await.unwrap();
-            }
-            assert!(cancel.is_cancelled());
-            let stored = SavedHosts::load(&bridge.profile_path).unwrap();
-            assert_eq!(
-                stored.get("root").map(HostProfile::reconnect_paused),
-                (!unpair).then_some(true)
-            );
-            let snapshot = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
-            assert!(snapshot["active"].is_null());
-            assert_eq!(
-                snapshot["hosts"].as_array().unwrap().len(),
-                usize::from(!unpair)
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn cancelled_websocket_anchor_drops_the_connection_before_admission() {
-        let dir = tempfile::tempdir().unwrap();
-        let attached =
-            HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current()).unwrap();
-        let bridge = attached.bridge.clone();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let args = input(&listener);
-        let connecting =
-            tokio::spawn(async move { bridge.dispatch("ios.connectWebSocket", args).await });
-        tokio::time::timeout(Duration::from_secs(3), async {
-            let mut ws = open_anchor(&listener).await;
-            attached
-                .bridge
-                .dispatch("ios.cancelPairing", Value::Null)
-                .await
-                .unwrap();
-            assert_eq!(
-                connecting.await.unwrap().unwrap_err(),
-                "connection cancelled"
-            );
-            assert!(matches!(ws.next().await, None | Some(Err(_))));
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test]
-    async fn stale_ui_anchor_cannot_put_query_mutation_or_subscription_on_the_new_host() {
-        let dir = tempfile::tempdir().unwrap();
-        let attached =
-            HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current()).unwrap();
-        let bridge = attached.bridge.clone();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let args = input(&listener);
-        let connecting =
-            tokio::spawn(async move { bridge.dispatch("ios.connectWebSocket", args).await });
-        tokio::time::timeout(Duration::from_secs(3), async {
-            let mut ws = open_anchor(&listener).await;
-            let session = Uuid::new_v4();
-            let connected = json!({"kind":"connected", "value":{
-                "version":1,"epoch":Uuid::new_v4(),"session":session,
-                "source":{"stateDomain":"root","deployment":Uuid::new_v4(),"revision":1},
-                "consumers":{"agent":[Uuid::new_v4()]},
-                "catalogue":{"endpoints":{"agent":{"registration_epoch":Uuid::new_v4()}}},
-            }});
-            let bytes = serde_json::to_vec(&connected).unwrap();
-            let mut frame = u32::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
-            frame.extend_from_slice(&bytes);
-            ws.send(Message::Binary(frame.into())).await.unwrap();
-            let state = connecting.await.unwrap().unwrap();
-            assert_eq!(state["active"]["session"], session.to_string());
-            let stale = json!({"anchorSession":Uuid::new_v4(),"endpoint":"agent","method":"openBot",
-                               "input":{},"subscriptionId":"watch"});
-            let (query, mutation) = tokio::join!(
-                attached.bridge.dispatch("ios.hostQuery", stale.clone()),
-                attached.bridge.mutate(stale.clone(), None),
-            );
-            assert_eq!(
-                query.unwrap_err(),
-                "remote Host anchor no longer matches UI"
-            );
-            assert_eq!(
-                mutation.unwrap_err(),
-                "remote Host anchor no longer matches UI"
-            );
-            assert!(
-                matches!(attached.bridge.open_subscription(stale, HostSender::default()).await,
-                Err(reason) if reason == "remote Host anchor no longer matches UI")
-            );
-        })
-        .await
-        .unwrap();
-    }
-
-    async fn send_frame(
-        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-        value: Value,
-    ) {
-        let bytes = serde_json::to_vec(&value).unwrap();
-        let mut frame = u32::try_from(bytes.len()).unwrap().to_be_bytes().to_vec();
-        frame.extend_from_slice(&bytes);
-        ws.send(Message::Binary(frame.into())).await.unwrap();
-    }
-
-    async fn read_frame(
-        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-    ) -> Value {
-        let _prefix = ws.next().await.unwrap().unwrap();
-        serde_json::from_slice(&ws.next().await.unwrap().unwrap().into_data()).unwrap()
-    }
-
-    #[tokio::test]
-    async fn another_host_can_disconnect_while_a_query_and_a_mutation_are_in_flight() {
-        let dir = tempfile::tempdir().unwrap();
-        let attached =
-            HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current()).unwrap();
-        let bridge = &attached.bridge;
-        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-
-        tokio::time::timeout(Duration::from_secs(3), async {
-            let session_a = Uuid::new_v4();
-            let session_b = Uuid::new_v4();
-            let connect = |listener: &TcpListener, root: &str| {
-                let mut args = input(listener);
-                args["rootId"] = json!(root);
-                bridge.dispatch("ios.connectWebSocket", args)
-            };
-            let (a_state, b_state, anchor_a, _anchor_b) = tokio::join!(
-                connect(&a, "a"),
-                connect(&b, "b"),
-                admit_anchor(&a, "a", session_a),
-                admit_anchor(&b, "b", session_b),
-            );
-            a_state.unwrap();
-            let b_generation = b_state.unwrap()["connections"]["b"]["connection"]["generation"].clone();
-            let args = |method| {
-                json!({
-                    "rootId": "b", "generation": b_generation, "endpoint": "agent", "method": method, "input": {}
-                })
-            };
-            let (query, mutation, ()) =
-                tokio::join!(
-                    bridge.dispatch("ios.hostQuery", args("read")),
-                    bridge.mutate(args("write"), None),
-                    async {
-                        let (method, first) = open_rpc(&b, session_b).await;
-                        let (other, second) = open_rpc(&b, session_b).await;
-                        assert_ne!(method, other);
-                        let (mut query, mut mutation) = if method == "read" {
-                            (first, second)
-                        } else {
-                            (second, first)
-                        };
-                        let reference = json!({"operation": Uuid::new_v4()});
-                        send_frame(
-                            &mut mutation,
-                            json!({"kind":"prepared","reference":reference}),
-                        )
-                        .await;
-                        assert_eq!(read_frame(&mut mutation).await["kind"], "confirm");
-
-                        drop(anchor_a);
-                        loop {
-                            let state = bridge.dispatch("ios.bootstrap", json!({})).await.unwrap();
-                            if state["connections"]["a"]["status"] != "connected" {
-                                assert_eq!(
-                                    state["connections"]["b"]["connection"]["session"],
-                                    session_b.to_string()
-                                );
-                                break;
-                            }
-                            tokio::task::yield_now().await;
-                        }
-
-                        send_frame(&mut query, json!({
-                        "kind":"finished","result":{"Ok":"read result"},"cleanup":{"Ok":null}
-                    })).await;
-                        send_frame(
-                            &mut mutation,
-                            json!({
-                                "kind":"mutation","cleanup":{"Ok":null},
-                                "reply":{"reference":reference,"receipt":{
-                                    "kind":"recorded","outcome":{"kind":"returned",
-                                        "result":{"kind":"success","value":"write result"}}
-                                }}
-                            }),
-                        )
-                        .await;
-                    },
-                );
-            assert_eq!(query.unwrap()["value"], "read result");
-            assert_eq!(mutation.unwrap()["value"], "write result");
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn progress_backpressure_is_lossless_and_isolated_to_the_call() {
-        let (_dir, host, app, mut events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT);
-        let bridge = &host.bridge;
-        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let (a_generation, a_session, _anchor_a) = progress_host(bridge, &a, "a").await;
-            let (b_generation, b_session, _anchor_b) = progress_host(bridge, &b, "b").await;
-            let (mut a_call, a_ref) =
-                start_progress(bridge, &a, "a", a_generation, a_session).await;
-            for step in 0..PROGRESS_WINDOW * 2 {
-                send_frame(&mut a_call, json!({"kind":"progress","value":step})).await;
-            }
-            finish_mutation(&mut a_call, a_ref).await;
-
-            let mut last = Value::Null;
-            for step in 0..PROGRESS_WINDOW {
-                last = events.recv().await.unwrap();
-                assert_progress(&last, "a", a_generation, json!(step));
-            }
-
-            // B's only prompt and its terminal error arrive while A is still unacked.
-            let (mut b_call, _) = start_progress(bridge, &b, "b", b_generation, b_session).await;
-            let prompt = json!({"url":"https://login.example.test/device","user_code":"SINGLE"});
-            send_frame(&mut b_call, json!({"kind":"progress","value":prompt})).await;
-            send_frame(
-                &mut b_call,
-                json!({"kind":"aborted","reason":"login failed"}),
-            )
-            .await;
-            assert_progress(&events.recv().await.unwrap(), "b", b_generation, prompt);
-            let terminal = events.recv().await.unwrap();
-            assert_eq!(terminal["rootId"], "b");
-            assert!(terminal["error"].as_str().unwrap().contains("login failed"));
-            assert!(events.try_recv().is_err(), "unacked A exceeded its window");
-
-            // Returning only one credit must deliver exactly the next frame.
-            ack_progress(bridge, &last, 1);
-            assert_progress(
-                &events.recv().await.unwrap(),
-                "a",
-                a_generation,
-                json!(PROGRESS_WINDOW),
-            );
-            ack_progress(bridge, &last, PROGRESS_WINDOW);
-            for step in PROGRESS_WINDOW + 1..PROGRESS_WINDOW * 2 {
-                assert_progress(
-                    &events.recv().await.unwrap(),
-                    "a",
-                    a_generation,
-                    json!(step),
-                );
-            }
-            // The terminal reply does not require ACKs for the last window.
-            assert_eq!(
-                events.recv().await.unwrap(),
-                json!({"rootId":"a","reply":{"value":"done"}}),
-            );
-        })
-        .await
-        .unwrap();
-        drop(app);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn retiring_the_host_wakes_unacked_progress_without_masking_the_error() {
-        let (_dir, host, app, mut events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT);
-        let bridge = &host.bridge;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let (old, session, _anchor) = progress_host(bridge, &listener, "root").await;
-            let (mut blocked, _) = start_progress(bridge, &listener, "root", old, session).await;
-            fill_progress_window(&mut blocked, &mut events, old).await;
-            send_frame(
-                &mut blocked,
-                json!({"kind":"aborted","reason":"original error"}),
-            )
-            .await;
-
-            let (new, session, _anchor) = progress_host(bridge, &listener, "root").await;
-            assert_ne!(old, new);
-            let terminal = events.recv().await.unwrap();
-            assert_eq!(terminal["rootId"], "root");
-            assert!(
-                terminal["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("original error")
-            );
-
-            let (mut call, reference) =
-                start_progress(bridge, &listener, "root", new, session).await;
-            send_frame(&mut call, json!({"kind":"progress","value":"fresh"})).await;
-            finish_mutation(&mut call, reference).await;
-            assert_progress(&events.recv().await.unwrap(), "root", new, json!("fresh"));
-            assert_eq!(
-                events.recv().await.unwrap(),
-                json!({"rootId":"root","reply":{"value":"done"}}),
-            );
-        })
-        .await
-        .unwrap();
-        drop(app);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn detaching_the_app_or_dropping_the_bridge_wakes_unacked_progress() {
-        for detach_app in [true, false] {
-            let (_dir, host, app, mut events) = progress_fixture(PROGRESS_ACK_STALL_TIMEOUT);
-            let bridge = host.bridge.clone();
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            tokio::time::timeout(Duration::from_secs(5), async {
-                let (generation, session, _anchor) =
-                    progress_host(&bridge, &listener, "root").await;
-                let (mut call, _) =
-                    start_progress(&bridge, &listener, "root", generation, session).await;
-                fill_progress_window(&mut call, &mut events, generation).await;
-                send_frame(&mut call, json!({"kind":"aborted","reason":"last error"})).await;
-                if detach_app {
-                    drop(app);
-                    assert!(matches!(call.next().await, None | Some(Err(_))));
-                } else {
-                    drop(host);
-                    let terminal = events.recv().await.unwrap();
-                    assert!(terminal["error"].as_str().unwrap().contains("last error"));
-                    drop(app);
-                }
-            })
-            .await
-            .unwrap();
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stalled_progress_leaves_the_terminal_host_error_visible() {
-        let stall_timeout = Duration::from_millis(50);
-        let (_dir, host, _app, mut events) = progress_fixture(stall_timeout);
-        let bridge = &host.bridge;
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let (generation, session, _anchor) = progress_host(bridge, &listener, "root").await;
-            let (mut call, _) =
-                start_progress(bridge, &listener, "root", generation, session).await;
-            for step in 0..PROGRESS_WINDOW {
-                send_frame(&mut call, json!({"kind":"progress","value":step})).await;
-                assert_progress(
-                    &events.recv().await.unwrap(),
-                    "root",
-                    generation,
-                    json!(step),
-                );
-            }
-
-            let start = tokio::time::Instant::now();
-            for step in PROGRESS_WINDOW..2 * PROGRESS_WINDOW {
-                send_frame(&mut call, json!({"kind":"progress","value":step})).await;
-            }
-            send_frame(
-                &mut call,
-                json!({"kind":"aborted","reason":"Host aborted the mutation"}),
-            )
-            .await;
-
-            let reply = events.recv().await.unwrap();
-            assert_eq!(reply["rootId"], "root");
-            assert!(
-                reply["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("Host aborted the mutation")
-            );
-            assert!(start.elapsed() >= stall_timeout);
-            assert!(
-                events.try_recv().is_err(),
-                "stalled call exceeded the progress window"
-            );
-        })
-        .await
-        .expect("stalled progress blocked the terminal Host error");
-    }
-
-    fn progress_fixture(
-        stall_timeout: Duration,
-    ) -> (
-        tempfile::TempDir,
-        HostBridge,
-        nsh_testing::Headless,
-        tokio::sync::mpsc::UnboundedReceiver<Value>,
-    ) {
-        let dir = tempfile::tempdir().unwrap();
-        let channel = HostChannel::new();
-        let host = HostBridge::attach_with_progress_stall_timeout(
-            channel.clone(),
-            dir.path().into(),
-            Handle::current(),
-            stall_timeout,
-        )
-        .unwrap();
-        let bundle = nsh_engine::Bundle::source(
-            r#"
-            import { host } from 'nsh';
-            host.on('ios.mutationProgress', event => host.post('test.event', event));
-            host.on('test.ack', ack => host.post('ios.ackMutationProgress', ack));
-            host.on('test.mutate', async (data) => {
-                const {rootId} = data;
-                try {
-                    const reply = await host.call('ios.hostMutate', data, {timeout: 0});
-                    host.post('test.event', {rootId, reply});
-                } catch (error) {
-                    host.post('test.event', {rootId, error: String(error)});
-                }
-            });
-        "#
-            .to_owned(),
-        )
-        .with_capabilities_json(Some(r#"{"host":true}"#))
-        .unwrap();
-        let (events, received) = tokio::sync::mpsc::unbounded_channel();
-        channel.handle("test.event", move |mut call| {
-            events.send(call.take_data()).unwrap();
-        });
-        let mut engine = nsh_engine::EngineConfig::new(bundle);
-        engine.host = channel;
-        engine.runtime = Some(Handle::current());
-        (
-            dir,
-            host,
-            nsh_testing::Headless::start(engine).unwrap(),
-            received,
-        )
-    }
-
-    async fn progress_host(
-        bridge: &Bridge,
-        listener: &TcpListener,
-        root: &str,
-    ) -> (
-        u64,
-        Uuid,
-        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-    ) {
-        let session = Uuid::new_v4();
-        let mut args = input(listener);
-        args["rootId"] = json!(root);
-        let (snap, anchor) = tokio::join!(
-            bridge.dispatch("ios.connectWebSocket", args),
-            admit_anchor(listener, root, session),
-        );
-        (
-            snap.unwrap()["active"]["generation"].as_u64().unwrap(),
-            session,
-            anchor,
-        )
-    }
-
-    async fn start_progress(
-        bridge: &Bridge,
-        listener: &TcpListener,
-        root: &str,
-        generation: u64,
-        session: Uuid,
-    ) -> (
-        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-        Value,
-    ) {
-        bridge
-            .channel
-            .send(
-                "test.mutate",
-                json!({
-                    "rootId":root, "generation":generation, "endpoint":"agent",
-                    "method":"write", "input":{}, "progressId":"shared",
-                }),
-            )
-            .unwrap();
-        let (_, mut call) = open_rpc(listener, session).await;
-        let reference = prepare_mutation(&mut call).await;
-        (call, reference)
-    }
-
-    async fn fill_progress_window(
-        call: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<Value>,
-        generation: u64,
-    ) {
-        for step in 0..=PROGRESS_WINDOW {
-            send_frame(call, json!({"kind":"progress","value":step})).await;
-        }
-        for step in 0..PROGRESS_WINDOW {
-            assert_progress(
-                &events.recv().await.unwrap(),
-                "root",
-                generation,
-                json!(step),
-            );
-        }
-    }
-
-    fn assert_progress(event: &Value, root: &str, generation: u64, value: Value) {
-        assert_eq!(event["rootId"], root, "{event}");
-        assert_eq!(event["generation"], generation, "{event}");
-        assert_eq!(event["progressId"], "shared", "{event}");
-        assert_eq!(event["value"], value, "{event}");
-    }
-
-    fn ack_progress(bridge: &Bridge, event: &Value, sequence: u64) {
-        bridge
-            .channel
-            .send(
-                "test.ack",
-                json!({
-                    "deliveryId":event["deliveryId"], "sequence":sequence,
-                }),
-            )
-            .unwrap();
-    }
-
-    async fn prepare_mutation(
-        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-    ) -> Value {
-        let reference = json!({"operation":Uuid::new_v4()});
-        send_frame(ws, json!({"kind":"prepared","reference":reference})).await;
-        assert_eq!(read_frame(ws).await["kind"], "confirm");
-        reference
-    }
-
-    async fn finish_mutation(
-        ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-        reference: Value,
-    ) {
-        send_frame(
-            ws,
-            json!({
-                "kind":"mutation","cleanup":{"Ok":null},
-                "reply":{"reference":reference,"receipt":{"kind":"recorded","outcome":{
-                    "kind":"returned","result":{"kind":"success","value":"done"},
-                }}},
-            }),
-        )
-        .await;
-    }
-
-    async fn admit_anchor(
-        listener: &TcpListener,
-        root: &str,
-        session: Uuid,
-    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
-        let mut ws = open_anchor(listener).await;
-        send_frame(
-            &mut ws,
-            json!({"kind":"connected", "value":{
-                "version":1,"epoch":Uuid::new_v4(),"session":session,
-                "source":{"stateDomain":root,"deployment":Uuid::new_v4(),"revision":1},
-                "consumers":{"agent":[Uuid::new_v4()]},
-                "catalogue":{"endpoints":{"agent":{"registration_epoch":Uuid::new_v4()}}},
-            }}),
-        )
-        .await;
-        ws
-    }
-
-    async fn open_rpc(
-        listener: &TcpListener,
-        session: Uuid,
-    ) -> (
-        String,
-        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-    ) {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut ws = accept_async(socket).await.unwrap();
-        assert_eq!(
-            read_frame(&mut ws).await["request"]["session"],
-            session.to_string()
-        );
-        send_frame(&mut ws, json!({"kind":"accepted"})).await;
-        let call = read_frame(&mut ws).await;
-        assert_eq!(read_frame(&mut ws).await, json!({}));
-        send_frame(&mut ws, json!({"kind":"ready"})).await;
-        (call["method"].as_str().unwrap().to_owned(), ws)
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn receipts_are_read_for_both_early_and_late_registrations() {
-        let dir = tempfile::tempdir().unwrap();
-        let attached =
-            HostBridge::attach(HostChannel::new(), dir.path().into(), Handle::current()).unwrap();
-        let bridge = attached.bridge.clone();
-        let host_peer_id = bridge.peer_id.to_string();
-        let scope = ReceiptScope {
-            root: "root".into(),
-            host_peer_id: host_peer_id.clone(),
-        };
-        let original = bridge.state.lock().await.next_generation();
-        bridge.state.lock().await.profiles.insert(scope.root.clone(), serde_json::from_value(json!({
-            "rootId":"root","hostName":"test","hostPeerId":host_peer_id,"relays":[],"directEndpoints":[]
-        })).unwrap());
-        let early = json!({"operation":Uuid::new_v4()});
-        let late = json!({"operation":Uuid::new_v4()});
-        bridge
-            .register_uncertain(original, scope.clone(), early.clone())
-            .await;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("ws://{}/runtime-host", listener.local_addr().unwrap());
-        let new = bridge
-            .state
-            .lock()
-            .await
-            .start_admission("root", CancellationToken::new());
-        let connecting = tokio::spawn({
-            let bridge = bridge.clone();
-            async move {
-                let connection = RemoteHostConnection::connect_websocket(
-                    &endpoint,
-                    TlsTrust::System,
-                    "fixture".into(),
-                    "root",
-                    "test".into(),
-                )
-                .await
-                .unwrap();
-                // Use the local wire fixture for RPC bytes; production uses the same
-                // receipt query framing over the admitted QUIC connection.
-                bridge.install(new, connection, "quic", None).await.unwrap()
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(3), async {
-            let mut anchor = open_anchor(&listener).await;
-            let session = Uuid::new_v4();
-            send_frame(
-                &mut anchor,
-                json!({"kind":"connected","value":{
-                    "version":1,"epoch":Uuid::new_v4(),"session":session,
-                    "source":{"stateDomain":"root","deployment":Uuid::new_v4(),"revision":1},
-                    "consumers":{"receipts":[Uuid::new_v4()]},
-                    "catalogue":{"endpoints":{"receipts":{"registration_epoch":Uuid::new_v4()}}}
-                }}),
-            )
-            .await;
-            connecting.await.unwrap();
-
-            let mut config = crate::engine_config(bridge.channel.clone(), Handle::current());
-            config.viewport =
-                nsh_core::Size::new(nsh_core::prelude::px(390.), nsh_core::prelude::px(844.));
-            config.environment.reduce_motion = true;
-            let mut app = nsh_testing::Headless::start(config).unwrap();
-            app.wait_for("text:test · Online").unwrap();
-
-            answer_receipt(&listener, session, &early, json!({"kind":"not_recorded"})).await;
-            app.wait_for("text:/Recovered 0 results.*1 operation is still unconfirmed/")
-                .unwrap();
-            bridge
-                .register_uncertain(original, scope, late.clone())
-                .await;
-            answer_receipt(
-                &listener,
-                session,
-                &late,
-                json!({"kind":"recorded","outcome":{"kind":"returned"}}),
-            )
-            .await;
-            app.wait_for("text:/Recovered 1 result.*1 operation is still unconfirmed/")
-                .unwrap();
-        })
-        .await
-        .unwrap();
-    }
-
-    async fn answer_receipt(
-        listener: &TcpListener,
-        session: Uuid,
-        reference: &Value,
-        receipt: Value,
-    ) {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut ws = accept_async(socket).await.unwrap();
-        assert_eq!(
-            read_frame(&mut ws).await["request"]["session"],
-            session.to_string()
-        );
-        send_frame(&mut ws, json!({"kind":"accepted"})).await;
-        let call = read_frame(&mut ws).await;
-        assert_eq!(call["endpoint"], "receipts");
-        assert_eq!(call["method"], "read");
-        assert_eq!(&call["input"], reference);
-        let _descriptors = read_frame(&mut ws).await;
-        send_frame(&mut ws, json!({"kind":"ready"})).await;
-        send_frame(
-            &mut ws,
-            json!({"kind":"finished",
-                "result":{"Ok":{"reference":reference,"receipt":receipt}},
-                "cleanup":{"Ok":null}
-            }),
-        )
-        .await;
-    }
-}
+mod tests;

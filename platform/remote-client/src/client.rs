@@ -572,6 +572,10 @@ pub struct RemoteCallHandle {
 }
 
 impl RemoteCallHandle {
+    pub fn root_id(&self) -> &str {
+        &self.source.state_domain
+    }
+
     async fn open_call_channel(
         &self,
         endpoint: &str,
@@ -1090,7 +1094,7 @@ impl RemoteHostConnection {
     }
 
     pub fn root_id(&self) -> &str {
-        &self.handle.source.state_domain
+        self.handle.root_id()
     }
 
     pub fn source(&self) -> &RemoteDeploymentRef {

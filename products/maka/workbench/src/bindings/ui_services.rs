@@ -164,7 +164,7 @@ impl Services {
             }
             let captured = self
                 .owner
-                .client
+                .client()
                 .bind_ui(source.clone(), self.instance.clone())
                 .await;
             match (captured, self.current_source()) {
@@ -430,7 +430,11 @@ impl UiScope {
         drop(this);
         execute(services.owner.clone(), async move {
             services.ensure_open()?;
-            let operations = services.owner.client.pending_ui(&services.instance).await?;
+            let operations = services
+                .owner
+                .client()
+                .pending_ui(&services.instance)
+                .await?;
             serde_json::to_value(operations).map_err(|error| error.to_string())
         })
         .await
@@ -444,10 +448,10 @@ impl UiScope {
             services.ensure_open()?;
             services
                 .owner
-                .client
+                .client()
                 .operation_for_ui(&services.instance, id)
                 .await?;
-            let reply = services.owner.client.recover(id).await?;
+            let reply = services.owner.client().recover(id).await?;
             serde_json::to_value(reply).map_err(|error| error.to_string())
         })
         .await
@@ -461,10 +465,10 @@ impl UiScope {
             services.ensure_open()?;
             services
                 .owner
-                .client
+                .client()
                 .operation_for_ui(&services.instance, id)
                 .await?;
-            let operation = services.owner.client.abandon_unprepared(id).await?;
+            let operation = services.owner.client().abandon_unprepared(id).await?;
             serde_json::to_value(operation).map_err(|error| error.to_string())
         })
         .await

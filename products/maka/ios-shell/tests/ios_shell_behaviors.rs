@@ -32,7 +32,7 @@ use maka_event_log::{
 use maka_host_runtime::application::{
     NativeRegistry,
     host::{Configuration, Host, LifecycleMode, Options, PeerPairingOptions},
-    logs,
+    logs, operations,
     transport::GATEWAY,
 };
 use maka_ios_shell::{bridge::HostBridge, engine_config};
@@ -55,6 +55,9 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+#[path = "ios_shell_behaviors/operation_recovery.rs"]
+mod operation_recovery;
 
 fn package(id: &str, host: Value) -> Package {
     Package::new(BTreeMap::from([(
@@ -97,6 +100,16 @@ async fn logs_host() -> (tempfile::TempDir, Arc<Host>) {
             "exports":{(maka_web_api::EXPORT):{"contract":web_contract,"availability":"required"}}
         }),
     );
+    let receipt_reader = operations::native();
+    let receipt_contract = &receipt_reader.exports["Receipts"];
+    let receipts = package(
+        "test.receipts",
+        json!({
+            "implementation":{"kind":"native","implementation":receipt_reader.implementation},
+            "configuration":receipt_reader.configuration,
+            "imports":{},"exports":{"Receipts":{"contract":receipt_contract,"availability":"required"}}
+        }),
+    );
     let gateway = package(
         "test.gateway",
         json!({
@@ -104,7 +117,8 @@ async fn logs_host() -> (tempfile::TempDir, Arc<Host>) {
             "configuration":{"type":"object"},"exports":{},
             "imports":{
                 "hostLogs":{"contract":contract,"cardinality":{"kind":"one"}},
-                "web":{"contract":web_contract,"cardinality":{"kind":"one"}}
+                "web":{"contract":web_contract,"cardinality":{"kind":"one"}},
+                "receipts":{"contract":receipt_contract,"cardinality":{"kind":"one"}}
             }
         }),
     );
@@ -116,18 +130,21 @@ async fn logs_host() -> (tempfile::TempDir, Arc<Host>) {
             "logs":{"key":Uuid::new_v4(),"package":{"source":"pinned","package":logs.application_ref()},"usePackage":"host"},
             "web":{"key":Uuid::new_v4(),"package":{"source":"pinned","package":web.application_ref()},"usePackage":"host",
                 "configuration":{"values":{"network":"denied"}}},
+            "receipts":{"key":Uuid::new_v4(),"package":{"source":"pinned","package":receipts.application_ref()},"usePackage":"host"},
             "gateway":{"key":consumer,"package":{"source":"pinned","package":gateway.application_ref()},"usePackage":"host",
                 "bindings":{
                 "hostLogs":[{"kind":"instance","path":["logs"],"export":"HostLogs"}],
-                "web":[{"kind":"instance","path":["web"],"export":maka_web_api::EXPORT}]
+                "web":[{"kind":"instance","path":["web"],"export":maka_web_api::EXPORT}],
+                "receipts":[{"kind":"instance","path":["receipts"],"export":"Receipts"}]
             }}
         }})).unwrap(),
-        vec![], vec![logs, web, gateway],
+        vec![], vec![logs, web, receipts, gateway],
     ).await.unwrap();
     let configuration = Configuration::PublicHost {
         endpoints: serde_json::from_value(json!({
             "hostLogs":{"consumer":[consumer],"import":"hostLogs","grant":{"methods":["read","watch"],"recovery":false}},
-            "web":{"consumer":[consumer],"import":"web","grant":{"methods":["snapshot","save","saveKey"],"recovery":false}}
+            "web":{"consumer":[consumer],"import":"web","grant":{"methods":["snapshot","save","saveKey"],"recovery":false}},
+            "receipts":{"consumer":[consumer],"import":"receipts","grant":{"methods":["read"],"recovery":true}}
         })).unwrap(),
         native: Default::default(),
         product_methods: Default::default(),
@@ -247,8 +264,9 @@ async fn signed_invite_is_confirmed_on_the_live_connection_and_revocation_is_vis
     let support = tempfile::tempdir().unwrap();
     let channel = HostChannel::new();
     let runtime = tokio::runtime::Handle::current();
-    let bridge =
-        HostBridge::attach(channel.clone(), support.path().to_owned(), runtime.clone()).unwrap();
+    let bridge = HostBridge::attach(channel.clone(), support.path().to_owned(), runtime.clone())
+        .await
+        .unwrap();
     let mut config = engine_config(channel, runtime);
     config.viewport = Size::new(px(390.), px(844.));
     config.environment = Environment {
@@ -358,8 +376,9 @@ async fn signed_invite_is_confirmed_on_the_live_connection_and_revocation_is_vis
     use nsh_core::platform::{Lifecycle, NetworkKind};
     let channel = HostChannel::new();
     let runtime = tokio::runtime::Handle::current();
-    let _bridge =
-        HostBridge::attach(channel.clone(), support.path().to_owned(), runtime.clone()).unwrap();
+    let _bridge = HostBridge::attach(channel.clone(), support.path().to_owned(), runtime.clone())
+        .await
+        .unwrap();
     let mut config = engine_config(channel, runtime);
     config.viewport = Size::new(px(390.), px(844.));
     config.environment = Environment {
@@ -524,7 +543,7 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         let support = tempfile::tempdir().unwrap();
         let channel = HostChannel::new();
         let runtime = tokio::runtime::Handle::current();
-        let _bridge = HostBridge::attach(channel.clone(), support.path().into(), runtime.clone()).unwrap();
+        let _bridge = HostBridge::attach(channel.clone(), support.path().into(), runtime.clone()).await.unwrap();
         let (reply, replies) = mpsc::unbounded_channel();
         let (item, mut items) = mpsc::unbounded_channel();
         let (state, mut states) = mpsc::unbounded_channel();
@@ -587,7 +606,7 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         let state = driver.call("ios.bootstrap", json!({})).await;
         let b_session = state["connections"][&b_id]["connection"]["session"].clone();
         assert_eq!(state["connections"][&a_id]["status"], "connected");
-        assert_eq!(state["active"]["rootId"], b_id);
+        assert_eq!(state["connections"][&b_id]["status"], "connected");
         driver.call("ios.networkChange", json!({})).await;
         for (name, reason) in [("界".repeat(43), "tooLong"), ("Build\nMac".into(), "controlCharacter")] {
             let invalid = driver.call("ios.renameHost", json!({"rootId":b_id,"hostName":name})).await;
@@ -599,7 +618,6 @@ async fn root_routed_calls_and_subscriptions_survive_other_host_reconnection_and
         let renamed = driver.call("ios.renameHost", json!({"rootId":b_id,"hostName":"  Build Mac  "})).await;
         assert_eq!(renamed["kind"], "saved");
         let renamed = &renamed["snapshot"];
-        assert_eq!(renamed["active"]["hostName"], "Build Mac");
         assert_eq!(renamed["connections"][&b_id]["connection"]["hostName"], "Build Mac");
         assert_eq!(renamed["connections"][&b_id]["connection"]["session"], b_session);
         loop {
@@ -731,6 +749,7 @@ async fn detached_engine_subscriptions_do_not_reach_the_replacement_engine() {
             support.path().into(),
             tokio::runtime::Handle::current(),
         )
+        .await
         .unwrap();
         let (reply_tx, replies) = mpsc::unbounded_channel();
         channel.handle("test.reply", move |mut call| {
@@ -1207,11 +1226,6 @@ async fn multi_host_tab_shell_isolates_scopes_and_routes_inbox_approval_by_root(
             }
         })));
     });
-    let (filter_tx, mut filter_rx) = mpsc::unbounded_channel();
-    channel.handle("ios.setFilter", move |mut call| {
-        filter_tx.send(call.take_data()).unwrap();
-        call.resolve(Value::Null);
-    });
     let (models_tx, mut models_rx) = mpsc::unbounded_channel();
     channel.handle("ios.ackMutationProgress", |_| {});
     let approved = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1397,10 +1411,6 @@ async fn multi_host_tab_shell_isolates_scopes_and_routes_inbox_approval_by_root(
 
     // Filter to MacBook Pro hides Linux Workstation's conversation.
     app.press("label:MacBook Pro").unwrap();
-    assert_eq!(
-        filter_rx.try_recv().unwrap(),
-        json!({"filter":{"kind":"single_computer","root_id":"root-a"}})
-    );
     app.wait_for_gone("text:Deploy migration", Duration::from_secs(2))
         .unwrap();
     app.wait_for("text:Catalog live update").unwrap();
@@ -1741,7 +1751,6 @@ async fn catalog_retry_survives_peer_reconnect_and_a_cached_empty_catalog() {
     let channel = HostChannel::new();
     let boot = initial.clone();
     channel.handle("ios.bootstrap", move |call| call.resolve(boot.clone()));
-    channel.handle("ios.setFilter", |call| call.resolve(Value::Null));
     let (list_tx, mut lists) = mpsc::unbounded_channel();
     channel.handle("ios.hostQuery", move |mut call| {
         let input = call.take_data();

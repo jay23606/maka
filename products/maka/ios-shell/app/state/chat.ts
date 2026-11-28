@@ -561,7 +561,6 @@ export async function fetchGitWorkspaceDiff(
     'agent',
     'gitWorkspaceDiff',
     { sessionId, area: null, worktreePath: null },
-    undefined,
     rootId,
   );
 }
@@ -719,7 +718,7 @@ export function createConversationController(
       const res = await hostQuery<{
         revision: number;
         entries: AgentInteractionSummary[];
-      }>('agent', 'pendingInteractions', { sessionId }, undefined, rootId);
+      }>('agent', 'pendingInteractions', { sessionId }, rootId);
       if (disposed) return;
       const records: AgentInteractionRecord[] = [];
       for (const entry of res?.entries ?? []) {
@@ -727,7 +726,6 @@ export function createConversationController(
           'agent',
           'interaction',
           { sessionId, requestId: entry.requestId },
-          undefined,
           rootId,
         ).catch(() => null);
         if (disposed) return;
@@ -750,7 +748,6 @@ export function createConversationController(
       'agent',
       'history',
       { sessionId, through, position, includeThinking: true, view },
-      undefined,
       rootId,
     );
   const agentPage = (page: AgentHistoryPage): AgentPage => {
@@ -969,13 +966,7 @@ export function createConversationController(
       try {
         while (flight.dirty && !disposed && activeHostInfo(rootId)?.generation === generation) {
           flight.dirty = false;
-          const obs = await hostQuery<AgentObservation>(
-            'agent',
-            'observe',
-            { sessionId },
-            undefined,
-            rootId,
-          );
+          const obs = await hostQuery<AgentObservation>('agent', 'observe', { sessionId }, rootId);
           if (disposed || activeHostInfo(rootId)?.generation !== generation) return;
           const current = observation();
           if (current && obs.session.revision < current.session.revision) continue;
@@ -1192,7 +1183,7 @@ export function createConversationController(
         },
         { rootId },
       );
-      queue.set(await hostQuery<AgentQueue>('agent', 'queue', { sessionId }, undefined, rootId));
+      queue.set(await hostQuery<AgentQueue>('agent', 'queue', { sessionId }, rootId));
       if (result.kind !== 'committed')
         throw new Error(tr('Could not update the message queue.'), {
           cause: result.kind === 'rejected' ? result.reason : result.kind,

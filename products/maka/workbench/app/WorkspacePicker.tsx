@@ -28,6 +28,7 @@ import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
 import { host as shell, platform } from 'nsh';
 import { useHost } from './host';
+import type { RootClient } from './rootClient';
 import type {
   AgentDirectory,
   AgentDirectoryPage,
@@ -82,8 +83,16 @@ export function WorkspacePicker(props: {
   close(instance: number): boolean;
   create(workspace: AgentWorkspaceSelection, label?: string): Promise<void>;
   changed(): void;
+  target?: {
+    name: string;
+    hostFs: boolean;
+    manageLocations: boolean;
+    query: RootClient['query'];
+  };
 }) {
   const host = useHost();
+  const queryHost = props.target?.query ?? host.query;
+  const localFilesystem = props.target?.hostFs ?? host.localFolderPicker !== false;
   const managing = signal(false);
   const picking = signal(false);
   const operations = createSettingsOperations(host);
@@ -147,10 +156,10 @@ export function WorkspacePicker(props: {
     loading.set(true);
     error.set('');
     try {
-      if (!read.trail.length) await host.refresh();
+      if (!read.trail.length && !props.target) await host.refresh();
       const directory = read.trail.at(-1);
       const after = previous?.kind === 'children' ? previous.after : null;
-      const page: AgentDirectoryPage = await host.query(
+      const page: AgentDirectoryPage = await queryHost(
         'agent',
         'directories',
         directory ? { kind: 'children', path: directory.path, after } : { kind: 'roots' },
@@ -450,7 +459,9 @@ export function WorkspacePicker(props: {
                     fontWeight: '600',
                   }}
                 >
-                  {tr('Choose workspace')}
+                  {props.target
+                    ? tr('Choose workspace on {computer}', { computer: props.target.name })
+                    : tr('Choose workspace')}
                 </Text>
                 <Button
                   accessibilityLabel={tr('Close workspace picker')}
@@ -497,23 +508,25 @@ export function WorkspacePicker(props: {
                   <Icon name="folder" color={C.secondary} />
                   <Text style={{ color: C.secondary, fontSize: 13 }}>{tr('Locations')}</Text>
                 </Button>
-                <Button
-                  accessibilityLabel={tr('Manage workspace locations')}
-                  onPress={inputAction(() => {
-                    removeKeys();
-                    removeSearchKeys();
-                    managing.set(true);
-                  }, null)}
-                  style={controlStyle()}
-                  hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
-                  disabledStyle={controlDisabledStyle}
-                >
-                  <Text style={{ color: C.accentText, fontSize: 13 }}>
-                    {tr('Manage locations')}
-                  </Text>
-                </Button>
-                <If when={ownTitleBar && host.localFolderPicker !== false}>
+                <If when={props.target?.manageLocations ?? true}>
+                  <Button
+                    accessibilityLabel={tr('Manage workspace locations')}
+                    onPress={inputAction(() => {
+                      removeKeys();
+                      removeSearchKeys();
+                      managing.set(true);
+                    }, null)}
+                    style={controlStyle()}
+                    hoverStyle={controlHoverStyle()}
+                    focusStyle={controlFocusStyle()}
+                    disabledStyle={controlDisabledStyle}
+                  >
+                    <Text style={{ color: C.accentText, fontSize: 13 }}>
+                      {tr('Manage locations')}
+                    </Text>
+                  </Button>
+                </If>
+                <If when={ownTitleBar && localFilesystem}>
                   <View style={{ flex: 1 }} />
                   <Button
                     disabled={picking()}

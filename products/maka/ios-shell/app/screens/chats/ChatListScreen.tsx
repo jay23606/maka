@@ -21,21 +21,18 @@ import { cleanup, computed, effect, safeAreaInsets, Scroll, signal, Text, View, 
 import { SegmentedControl, isAvailable } from 'nsh/mobile';
 import { ThinkingMark, ShimmerText } from '../../ui/ThinkingMark';
 import { AlertDialog, ContextMenu, Input, NavPage, Sheet } from 'nsh/base';
-import { hasAgentEndpoint } from '../../bridge';
+import { hasAgentEndpoint, type OperationRecovery } from '../../bridge';
 import { currentLocale, tr } from '../../locale';
 import {
   connectedHosts,
-  connectSavedHost,
-  currentDisconnectNotice,
-  currentRecoveryNotice,
-  dismissDisconnectNotice,
   dismissRecoveryNotice,
   hostConnectionProgress,
+  hostRecoveryNotice,
   hostStatusKind,
   isHostConnected,
   openAddComputerFlow,
   savedHosts,
-  scopedConnection,
+  scopedHosts,
   showToast,
   selectedScopeRootId,
   selectScope,
@@ -46,14 +43,14 @@ import {
   pinnedSessions,
   recentSessions,
   refreshAllSessions,
-  retryFailedSessions,
+  hostSessionSync,
+  retryHostSessions,
   renameSession,
   sessionSearchQuery,
   canLoadMoreSessions,
   hasMoreSessions,
   loadingMoreSessions,
   loadMoreSessions,
-  sessionPaginationFailed,
   setSessionSearchQuery,
   setShowingArchivedSessions,
   showingArchivedSessions,
@@ -61,6 +58,7 @@ import {
   workingSessions,
   filteredSessions,
   scopedBots,
+  scopedCatalogPartial,
   scopedSessionLoad,
   openHostBot,
   roomMembers,
@@ -81,7 +79,7 @@ import {
   StatusDot,
   type ScopePillItem,
 } from '../../ui';
-import { ConnectionProgress } from '../../ui/ConnectionProgress';
+import { HostListNotices } from '../../ui/HostListNotices';
 import { ListSkeleton } from '../../ui/Skeleton';
 import { NewChatSheet } from './NewChatSheet';
 
@@ -114,7 +112,7 @@ function SessionRow(props: {
 }) {
   const s = () => props.item.session;
   const workspaceName = () => s().workspace?.path?.split('/').filter(Boolean).pop() || '';
-  const showComputer = () => savedHosts().length > 1 && selectedScopeRootId() === 'all';
+  const showComputer = () => savedHosts().length > 1 && selectedScopeRootId() === null;
   const attribution = () =>
     [showComputer() ? props.item.hostName : '', workspaceName()].filter(Boolean).join(' · ');
 
@@ -335,9 +333,9 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
     connectedHosts().some(
       (c) =>
         hasAgentEndpoint(c.connection) &&
-        (selectedScopeRootId() === 'all' || c.host.rootId === selectedScopeRootId()),
+        (selectedScopeRootId() === null || c.host.rootId === selectedScopeRootId()),
     );
-  const botStrip = () => savedHosts().length > 1 && selectedScopeRootId() === 'all';
+  const botStrip = () => savedHosts().length > 1 && selectedScopeRootId() === null;
   const openBot = async (rootId: string, hostName: string) => {
     try {
       props.onOpenSession(await openHostBot(rootId, hostName));
@@ -347,7 +345,7 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
   };
 
   const scopeItems = (): ScopePillItem[] => [
-    { id: 'all', label: tr('All') },
+    { id: '', label: tr('All') },
     ...savedHosts().map((host) => ({
       id: host.rootId,
       label: host.hostName,
@@ -361,43 +359,18 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
     inCategory(pinnedSessions()).length > 0 ||
     inCategory(recentSessions()).length > 0;
 
-  const connection = computed(() => scopedConnection(selectedScopeRootId()));
-  const connectionProgress = () => {
-    const { kind } = connection();
-    return kind === 'connecting' || kind === 'reconnecting' ? kind : null;
-  };
-  const offlineHost = () => {
-    const state = connection();
-    return state.kind === 'offline' ? state.host : null;
-  };
-  const syncFailed = () => scopedSessionLoad().error !== null || sessionPaginationFailed();
   const initialLoading = () => {
     const load = scopedSessionLoad();
-    return !syncFailed() && !load.hasItems && (load.loading || connectionProgress());
+    return (
+      !load.failed &&
+      !load.hasItems &&
+      (load.loading || scopedHosts().some(({ rootId }) => hostConnectionProgress(rootId)))
+    );
   };
   const refreshingEmptyList = () =>
     !scopedSessionLoad().hasItems && scopedSessionLoad().refreshing && !initialLoading();
-  const disconnectWarning = () => {
-    const notice = currentDisconnectNotice();
-    const rootId = notice?.rootId;
-    if (rootId && hostConnectionProgress(rootId)) return null;
-    return notice;
-  };
-
-  const connectedNonAgentHost = () => {
-    const online = connectedHosts();
-    if (!online.length) return null;
-    const scope = selectedScopeRootId();
-    const scoped = scope === 'all' ? online : online.filter((c) => c.host.rootId === scope);
-    if (scoped.length > 0 && scoped.every((c) => !hasAgentEndpoint(c.connection))) {
-      return scoped[0].host;
-    }
-    return null;
-  };
-
-  const recoveryBannerText = () => {
-    const rec = currentRecoveryNotice();
-    if (!rec) return '';
+  const recoveryBannerText = (rec: OperationRecovery) => {
+    if (rec.error) return tr('Could not recover operations');
     return rec.pending > 0
       ? tr(
           'Recovered {settled, plural, one {# result} other {# results}}. {pending, plural, one {# operation is} other {# operations are}} still unconfirmed. No automatic retry.',
@@ -540,8 +513,8 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
           <If when={savedHosts().length > 1}>
             <ScopePills
               items={scopeItems()}
-              selectedId={selectedScopeRootId()}
-              onSelect={selectScope}
+              selectedId={selectedScopeRootId() ?? ''}
+              onSelect={(id) => selectScope(id || null)}
             />
           </If>
 
@@ -679,45 +652,42 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
             </If>
           </If>
 
-          <If when={connectionProgress()}>
-            {(progress) => (
-              <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 12 }}>
-                <ConnectionProgress kind={progress()} />
-              </View>
+          <HostListNotices
+            hosts={scopedHosts()}
+            sync={hostSessionSync}
+            syncErrorTitle={tr('Could not sync chats')}
+            onRetry={retryHostSessions}
+            showSyncProgress={scopedSessionLoad().hasItems || scopedHosts().length > 1}
+            showDisconnects
+          />
+
+          <Each of={scopedHosts()} key={(host) => host.rootId}>
+            {(host) => (
+              <If when={hostRecoveryNotice(host().rootId)}>
+                {(notice) => (
+                  <BannerNotice
+                    tone={notice().error || notice().pending > 0 ? 'warning' : 'info'}
+                    title={recoveryBannerText(notice())}
+                    source={scopedHosts().length > 1 ? host().hostName : undefined}
+                    detail={notice().error}
+                    onDismiss={() => dismissRecoveryNotice(host().rootId)}
+                  />
+                )}
+              </If>
             )}
-          </If>
+          </Each>
 
-          <If when={currentRecoveryNotice()}>
-            <BannerNotice
-              tone="info"
-              title={recoveryBannerText()}
-              onDismiss={dismissRecoveryNotice}
-            />
-          </If>
-
-          <If when={disconnectWarning()}>
-            {(notice) => (
-              <BannerNotice
-                tone="warning"
-                title={tr('Computer disconnected')}
-                detail={notice().reason}
-                actionLabel={notice().rootId ? tr('Reconnect') : undefined}
-                onAction={
-                  notice().rootId ? () => void connectSavedHost(notice().rootId!) : undefined
-                }
-                onDismiss={dismissDisconnectNotice}
-              />
-            )}
-          </If>
-
-          <If when={syncFailed()}>
-            <BannerNotice
-              tone="warning"
-              title={tr('Could not sync chats')}
-              detail={scopedSessionLoad().error ?? undefined}
-              actionLabel={tr('Retry')}
-              onAction={retryFailedSessions}
-            />
+          <If when={scopedCatalogPartial()}>
+            <Text
+              style={{
+                ...type.footnote,
+                color: token('muted-foreground'),
+                paddingHorizontal: spacing.pageX,
+                marginBottom: 12,
+              }}
+            >
+              {tr('Showing partial results')}
+            </Text>
           </If>
 
           <SessionSection
@@ -764,63 +734,36 @@ export function ChatListScreen(props: { onOpenSession: (item: ScopedSession) => 
               !hasAnySessions() &&
               !initialLoading() &&
               !refreshingEmptyList() &&
-              (!syncFailed() || scopedSessionLoad().hasItems)
+              (!scopedSessionLoad().failed || scopedSessionLoad().hasItems) &&
+              (canCompose() || scopedHosts().length === 0)
             }
           >
             <View style={{ flex: 1, justifyContent: 'center', paddingBottom: 40 }}>
-              <If
-                when={offlineHost()}
-                else={
-                  <If
-                    when={connectedNonAgentHost()}
-                    else={
-                      <EmptyState
-                        icon="chat"
-                        title={
-                          sessionSearchQuery().trim()
-                            ? hasMoreSessions()
-                              ? tr('No matches in loaded chats')
-                              : tr('No matching chats')
-                            : tr('No conversations yet')
-                        }
-                        subtitle={
-                          sessionSearchQuery().trim()
-                            ? tr('Try a different search term or switch the computer filter.')
-                            : tr(
-                                'Start a conversation on any connected computer and it will appear here automatically.',
-                              )
-                        }
-                        actionTitle={
-                          !sessionSearchQuery().trim() && canCompose() ? tr('New Chat') : undefined
-                        }
-                        onAction={
-                          !sessionSearchQuery().trim() && canCompose()
-                            ? () => newChatOpen.set(true)
-                            : undefined
-                        }
-                      />
-                    }
-                  >
-                    <EmptyState
-                      icon="laptop"
-                      tint="success"
-                      title={tr('{name} · Online', { name: connectedNonAgentHost()!.hostName })}
-                      subtitle={tr(
-                        'This computer is connected, and Agent conversations are not enabled on it.',
-                      )}
-                    />
-                  </If>
+              <EmptyState
+                icon="chat"
+                title={
+                  sessionSearchQuery().trim()
+                    ? hasMoreSessions()
+                      ? tr('No matches in loaded chats')
+                      : tr('No matching chats')
+                    : tr('No conversations yet')
                 }
-              >
-                <EmptyState
-                  icon="laptop"
-                  tint="muted"
-                  title={tr('{name} is offline', { name: offlineHost()!.hostName })}
-                  subtitle={tr('Reconnect to sync your conversations from this computer.')}
-                  actionTitle={tr('Reconnect')}
-                  onAction={() => void connectSavedHost(offlineHost()!.rootId)}
-                />
-              </If>
+                subtitle={
+                  sessionSearchQuery().trim()
+                    ? tr('Try a different search term or switch the computer filter.')
+                    : tr(
+                        'Start a conversation on any connected computer and it will appear here automatically.',
+                      )
+                }
+                actionTitle={
+                  !sessionSearchQuery().trim() && canCompose() ? tr('New Chat') : undefined
+                }
+                onAction={
+                  !sessionSearchQuery().trim() && canCompose()
+                    ? () => newChatOpen.set(true)
+                    : undefined
+                }
+              />
             </View>
           </If>
           <View onLayout={({ bounds }) => catalogEnd.set(bounds.origin.y)} />

@@ -248,7 +248,7 @@ struct UploadWatch {
 
 impl UploadSubscription {
     pub(super) fn new(scope: Arc<Scope>) -> Self {
-        let receiver = scope.owner.client.watch_uploads();
+        let receiver = scope.owner.client().watch_uploads();
         Self {
             scope,
             updates: Arc::new(Mutex::new(UploadWatch {

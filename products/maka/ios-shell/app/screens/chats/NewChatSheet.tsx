@@ -37,7 +37,7 @@ import {
 import { hapticNotification, hapticSelection } from '../../state/preferences';
 import {
   createHostSession,
-  allSessions,
+  hostSessions,
   listHostDirectoryRoots,
   listHostProjects,
   listHostModels,
@@ -209,11 +209,8 @@ export function NewChatSheet(props: {
     }));
   const candidates = () => [
     ...presets().map((preset) => ({ id: 'preset:' + preset.id, title: preset.name })),
-    ...allSessions()
-      .filter(
-        (item) =>
-          item.rootId === targetRootId() && item.session.kind === 'agent' && !item.session.archived,
-      )
+    ...hostSessions(targetRootId())
+      .filter(({ session }) => session.kind === 'agent' && !session.archived)
       .map(({ session }) => ({ id: 'session:' + session.id, title: session.title })),
   ];
   const reset = () => {

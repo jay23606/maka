@@ -22,6 +22,7 @@ import {
   cleanup,
   createAnimatedValue,
   effect,
+  keymap,
   platform,
   reduceMotion,
   signal,
@@ -31,7 +32,10 @@ import {
   type Signal,
 } from 'nsh';
 import { host as nativeHost } from 'maka/host';
-import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentWorkspaceSelection,
+  QuoteRef,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import { SideAskCard, SideCardFrame } from './SideQuestionCard';
 import { Button } from 'nsh/base';
 import type { UiModule, UiRootProps } from '../../../../packages/plugin-sdk/src/workbench.js';
@@ -57,7 +61,7 @@ import { currentWindow } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
 import { appUpdater } from './appUpdater';
 import { createQuickTools, QuickToolsSettings, type QuickTools } from './QuickTools';
-import { ownTitleBar, windowTitle } from './chrome';
+import { ownTitleBar, routeRootCreation, windowTitle } from './chrome';
 import {
   createPreviewDialog,
   createSidebarHover,
@@ -74,6 +78,22 @@ import { ConversationSkeleton, SidebarListSkeleton } from './Loading';
 import { currentLocale, tr } from './locale';
 import { toast } from './toastStore';
 import { bodyTextStyle, C, controlFocusStyle, controlHoverStyle, controlStyle, radius } from './ui';
+import { createHost, HostProvider, uiHost } from './host';
+import { InteractionAction } from './InteractionComposer';
+import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
+import { RemoteConversation } from './RemoteConversation';
+import { ConnectComputer, RootSidebar } from './RootSidebar';
+import { WorkspacePicker } from './WorkspacePicker';
+import { createRootCatalog } from './rootCatalog';
+import { connectRoot, listRoots, rootClient } from './rootClient';
+import {
+  creationTarget,
+  sessionKey,
+  type ProjectCheckout,
+  type RootInfo,
+  type ScopedSessionRef,
+} from './scopedRoots';
+import { errorText, renderText, UiError } from './text';
 
 type Configuration = {
   navigation: UiTarget;
@@ -84,6 +104,9 @@ type Configuration = {
 };
 type SavedRoot = {
   sessionId: string | null;
+  remoteSession?: ScopedSessionRef | null;
+  showComputers?: boolean;
+  targetRootId?: string;
   sideSessionIds?: string[];
   workspaceMode?: 'conversations' | 'rooms';
   roomSessionId?: string | null;
@@ -109,6 +132,36 @@ function App(
   const configuration = context.configuration as unknown as Configuration;
   const saved = context.restored as SavedRoot | null;
   const selected = signal(saved === null ? nativeHost.initialSession : saved.sessionId);
+  const remote = signal<ScopedSessionRef | null>(saved?.remoteSession ?? null);
+  const showComputers = signal(saved?.showComputers ?? remote() !== null);
+  const computersDialog = signal(false);
+  const roots = signal<RootInfo[]>([]);
+  const appHost = createHost(uiHost);
+  const localRoot = () => roots().find(({ kind }) => kind === 'local');
+  const scopedSelection = (): ScopedSessionRef | null => {
+    const remoteSession = remote();
+    if (remoteSession) return remoteSession;
+    const rootId = localRoot()?.rootId;
+    const sessionId = selected();
+    return rootId && sessionId ? { rootId, sessionId } : null;
+  };
+  const remoteTitle = signal('');
+  const targetRootId = signal(saved?.targetRootId);
+  const target = () => creationTarget(roots(), targetRootId());
+  const checkout = signal<ProjectCheckout | null>(null);
+  const chooseTarget = (rootId: string, nextCheckout?: ProjectCheckout) => {
+    batch(() => {
+      targetRootId.set(rootId);
+      checkout.set(nextCheckout ?? null);
+    });
+  };
+  const connection = signal<{ rootId?: string; name?: string } | null>(null);
+  const showConnect = (root?: RootInfo) =>
+    connection.set(root?.kind === 'remote' ? { rootId: root.rootId, name: root.name } : {});
+  const picker = signal<{ root: RootInfo; instance: number } | null>(null);
+  const creating = signal(false);
+  const drafts = signal(new Map<string, string>());
+  const sending = signal(new Set<string>());
   const sidebarExpanded = signal(saved?.sidebarExpanded ?? true);
   const workspaceMode = signal<'conversations' | 'rooms'>(saved?.workspaceMode ?? 'conversations');
   const roomWorkspace = signal<RoomWorkspaceHandle | null>(null);
@@ -122,7 +175,9 @@ function App(
       ? tr('Settings')
       : workspaceMode() === 'rooms'
         ? (roomWorkspace()?.title() ?? tr('Rooms'))
-        : (session()?.title() ?? null),
+        : remote()
+          ? remoteTitle() || tr('Conversation')
+          : (session()?.title() ?? null),
   );
   const restoredSides = platform.idiom === 'terminal' ? [] : (saved?.sideSessionIds ?? []);
   const sides = signal<SidePane[]>(restoredSides.map((id) => createSide(id)));
@@ -173,6 +228,26 @@ function App(
     alive = false;
     navigationGeneration++;
   });
+  let rootsRead = 0;
+  const refreshRoots = async () => {
+    const read = ++rootsRead;
+    const found = await listRoots();
+    if (!alive || rootsRead !== read) return;
+    const previous = roots();
+    if (JSON.stringify(previous) !== JSON.stringify(found)) roots.set(found);
+  };
+  const reportRoots = (reason: unknown) =>
+    toast.show({
+      tone: 'danger',
+      message: renderText(errorText(reason, 'Could not load computers.')),
+    });
+  const checkConnections = () => void refreshRoots().catch(reportRoots);
+  const rootCatalog = createRootCatalog(
+    () => showComputers() && workspaceMode() === 'conversations' && !settingsOpened(),
+    roots,
+    checkConnections,
+  );
+  if (showComputers()) void refreshRoots().catch(reportRoots);
   const mainWindow = currentWindow();
   const plugins = createWorkbenchPlugins(runtime, {
     sessionId: selected,
@@ -200,7 +275,8 @@ function App(
   const sideCard = signal<SideCard | null>(null);
   const sideCardBudget = () =>
     workspaceMode() === 'conversations' && sideCard() !== null ? sideCardWidth() : 0;
-  const previewShown = () => plugins.panel() !== null || (preview()?.shown() ?? false);
+  const previewShown = () =>
+    remote() === null && (plugins.panel() !== null || (preview()?.shown() ?? false));
   const previewFullscreen = () =>
     platform.idiom !== 'terminal' &&
     plugins.panel() === null &&
@@ -429,6 +505,7 @@ function App(
         settingsOpened.set(false);
         workspaceMode.set('conversations');
         selected.set(id);
+        remote.set(null);
       });
       return true;
     } catch (reason) {
@@ -436,6 +513,101 @@ function App(
       return false;
     }
   };
+  const openScoped = async (ref: ScopedSessionRef) => {
+    if (!alive || blocked()) return false;
+    const root = roots().find(({ rootId }) => rootId === ref.rootId);
+    if (!root?.connected) return false;
+    if (root.kind === 'local') return openSession(ref.sessionId);
+    const generation = ++navigationGeneration;
+    const current = () => alive && !blocked() && navigationGeneration === generation;
+    try {
+      if (!remote() && session() && !(await session()!.leave())) return false;
+      if (workspaceMode() === 'rooms') await roomWorkspace()?.flush();
+      if (!current() || !(await closeSideCard()) || !(await closeLauncher())) return false;
+      if (!current()) return false;
+      closePreview();
+      batch(() => {
+        if (sessionKey(ref) !== (remote() && sessionKey(remote()!))) remoteTitle.set('');
+        remote.set(ref);
+        workspaceMode.set('conversations');
+        settingsOpened.set(false);
+      });
+      return true;
+    } catch (reason) {
+      reportRoots(reason);
+      return false;
+    }
+  };
+  const showLocal = () => {
+    navigationGeneration++;
+    batch(() => {
+      remote.set(null);
+      showComputers.set(false);
+      if (localRoot()) chooseTarget(localRoot()!.rootId);
+    });
+  };
+  const createScoped = async (root: RootInfo, workspace: AgentWorkspaceSelection) => {
+    if (creating() || blocked() || !roots().find(({ rootId }) => rootId === root.rootId)?.connected)
+      return;
+    creating.set(true);
+    const navigation = navigationGeneration;
+    try {
+      const result = await rootClient(root.rootId).mutate('create', {
+        kind: 'agent',
+        automaticTitle: true,
+        title: tr('New conversation'),
+        labels: [],
+        workspace,
+      });
+      if (result.kind !== 'created') throw new UiError('Could not open the conversation.');
+      if (alive && navigation === navigationGeneration)
+        await openScoped({ rootId: root.rootId, sessionId: result.session.id });
+    } catch (reason) {
+      if (alive)
+        toast.show({
+          tone: 'danger',
+          message: renderText(errorText(reason, 'Could not open the conversation.')),
+        });
+    } finally {
+      creating.set(false);
+    }
+  };
+  let pickerInstance = 0;
+  const newScoped = () => {
+    const root = target();
+    if (
+      !root?.connected ||
+      !root.endpoints.includes('agent') ||
+      creating() ||
+      blocked() ||
+      picker() ||
+      connection()
+    )
+      return;
+    computersDialog.set(false);
+    const chosen = checkout();
+    if (chosen?.rootId === root.rootId) {
+      const { path, projectId } = chosen;
+      const workspace: AgentWorkspaceSelection = projectId
+        ? { kind: 'project', path, projectId }
+        : { kind: 'directory', path };
+      void createScoped(root, workspace);
+    } else {
+      picker.set({ root, instance: ++pickerInstance });
+    }
+  };
+  const showingFleet = () =>
+    showComputers() && workspaceMode() === 'conversations' && !settingsOpened();
+  const fleetNew = () => {
+    if (!showingFleet()) return false;
+    newScoped();
+    return true;
+  };
+  cleanup(routeRootCreation(fleetNew));
+  effect(() => {
+    if (showingFleet())
+      cleanup(keymap.bind('mod+n', fleetNew, { when: 'always', overFocused: true }));
+  });
   const vacate = (id: string) => {
     const side = sideFor(id);
     if (side) return openSide(side, null);
@@ -487,6 +659,7 @@ function App(
     sessionId: selected,
     visible: () =>
       workspaceMode() === 'conversations' &&
+      remote() === null &&
       !settingsOpened() &&
       !(plugins.panel() && !canDockPreview(sideCardBudget())),
     paneVisible: conversationPaneVisible,
@@ -682,6 +855,48 @@ function App(
     const id = assistant()?.id();
     if (id !== undefined && (await closeLauncher())) await showSession(id);
   };
+  const openComputers = () => {
+    showComputers.set(true);
+    if (!shell.sidebarDocked()) computersDialog.set(true);
+    checkConnections();
+  };
+  const fleetSidebar = (temporary?: boolean, dialog?: boolean) => (
+    <RootSidebar
+      roots={roots}
+      catalog={rootCatalog}
+      selected={scopedSelection}
+      target={target}
+      targetRootId={targetRootId}
+      checkout={checkout}
+      choose={chooseTarget}
+      open={(ref) => {
+        computersDialog.set(false);
+        void openScoped(ref);
+      }}
+      newConversation={() => {
+        computersDialog.set(false);
+        newScoped();
+      }}
+      creating={creating}
+      connect={() => {
+        computersDialog.set(false);
+        showConnect();
+      }}
+      reconnect={(root) => {
+        computersDialog.set(false);
+        showConnect(root);
+      }}
+      refreshRoots={() => void refreshRoots().then(rootCatalog.refresh).catch(reportRoots)}
+      local={() => {
+        computersDialog.set(false);
+        showLocal();
+      }}
+      toggle={shell.hideSidebar}
+      dialog={dialog}
+      pin={temporary ? shell.showSidebar : undefined}
+      suppressHover={sidebarHover.suppressUntilExit}
+    />
+  );
   cleanup(
     props.saveWith(async () => {
       await roomWorkspace()?.flush();
@@ -689,6 +904,9 @@ function App(
         workspaceMode: workspaceMode(),
         roomSessionId: roomWorkspace()?.selected() ?? saved?.roomSessionId ?? null,
         sessionId: selected(),
+        remoteSession: remote(),
+        showComputers: showComputers(),
+        targetRootId: targetRootId(),
         sideSessionIds: besides(),
         sidebarExpanded: sidebarExpanded(),
         settings: settingsOpened() ? { model: settingsModel(), page: settingsPage() } : null,
@@ -731,25 +949,35 @@ function App(
             const current = preview();
             if (current?.setFullscreen) current.setFullscreen(!(current.fullscreen?.() ?? false));
           }}
-          floatingComposer={() => (session()?.floatingComposer?.() as JSX.Element | null) ?? null}
+          floatingComposer={() =>
+            remote() ? null : ((session()?.floatingComposer?.() as JSX.Element | null) ?? null)
+          }
           previewDialog={previewDialog}
           closePreview={closePreview}
           sides={sides}
           card={() => (workspaceMode() === 'conversations' ? sideCard() : null)}
-          navigation={(temporary) =>
-            runtime.renderView(
-              configuration.navigation,
-              conversationNavigationView,
-              {
-                shell,
-                openRooms: () => void switchWorkspace('rooms'),
-                suppressSidebarHover: sidebarHover.suppressUntilExit,
-                holdSidebarHover: temporary ? sidebarHover.hold : undefined,
-                pinSidebar: temporary ? shell.showSidebar : undefined,
-              },
-              { loading: () => <SidebarListSkeleton /> },
-            )
-          }
+          navigation={(temporary) => (
+            <If
+              when={showComputers()}
+              else={runtime.renderView(
+                configuration.navigation,
+                conversationNavigationView,
+                {
+                  shell,
+                  openRooms: () => void switchWorkspace('rooms'),
+                  navigationMore: () => (
+                    <InteractionAction label={tr('All computers')} onPress={openComputers} />
+                  ),
+                  suppressSidebarHover: sidebarHover.suppressUntilExit,
+                  holdSidebarHover: temporary ? sidebarHover.hold : undefined,
+                  pinSidebar: temporary ? shell.showSidebar : undefined,
+                },
+                { loading: () => <SidebarListSkeleton /> },
+              )}
+            >
+              {fleetSidebar(temporary)}
+            </If>
+          )}
           preview={(docked) =>
             plugins.panel() !== null ? (
               <PluginPanel docked={docked} controller={plugins} />
@@ -765,18 +993,92 @@ function App(
             )
           }
         >
-          {runtime.renderView(
-            configuration.session,
-            conversationSessionView,
-            {
-              shell,
-              attach(handle) {
-                if (session() !== handle) session.set(handle);
+          <WorkspaceSurface visible={() => remote() === null}>
+            {runtime.renderView(
+              configuration.session,
+              conversationSessionView,
+              {
+                shell,
+                attach(handle) {
+                  if (session() !== handle) session.set(handle);
+                },
               },
-            },
-            { loading: () => <ConversationSkeleton /> },
-          )}
+              { loading: () => <ConversationSkeleton /> },
+            )}
+          </WorkspaceSurface>
+          <HostProvider value={appHost}>
+            <Each of={remote() ? [remote()!] : []} key={sessionKey}>
+              {(ref) => {
+                const key = sessionKey(ref());
+                const root = () => roots().find(({ rootId }) => rootId === ref().rootId);
+                return (
+                  <If
+                    when={root()?.connected}
+                    else={
+                      <View style={{ flex: 1, padding: 24, gap: 12 }}>
+                        <Text style={{ ...bodyTextStyle, color: C.text }}>
+                          {tr('The computer is unavailable.')}
+                        </Text>
+                        <InteractionAction
+                          label={tr('Connect computer')}
+                          onPress={() => showConnect(root())}
+                        />
+                        <InteractionAction label={tr('This computer')} onPress={showLocal} />
+                      </View>
+                    }
+                  >
+                    <RemoteConversation
+                      root={root()!}
+                      session={ref()}
+                      blocked={blocked}
+                      local={showLocal}
+                      browser={{
+                        get navigationDocked() {
+                          return shell.sidebarDocked() && sidebarExpanded();
+                        },
+                        get expanded() {
+                          return sidebarExpanded();
+                        },
+                        previewDocked: false,
+                        hidden: false,
+                        sidebarHover: shell.sidebarHover,
+                        toggle: () => {
+                          if (!shell.sidebarDocked()) computersDialog.set(true);
+                          else sidebarExpanded.set(!sidebarExpanded());
+                        },
+                      }}
+                      setTitle={remoteTitle.set}
+                      checkConnection={checkConnections}
+                      draft={() => drafts().get(key) ?? ''}
+                      edit={(value) =>
+                        drafts.update((previous) => {
+                          const next = new Map(previous);
+                          if (value) next.set(key, value);
+                          else next.delete(key);
+                          return next;
+                        })
+                      }
+                      sending={() => sending().has(key)}
+                      setSending={(value) =>
+                        sending.update((previous) => {
+                          const next = new Set(previous);
+                          if (value) next.add(key);
+                          else next.delete(key);
+                          return next;
+                        })
+                      }
+                    />
+                  </If>
+                );
+              }}
+            </Each>
+          </HostProvider>
         </Workbench>
+        <If when={!shell.sidebarDocked() && !remote()}>
+          <View style={{ alignItems: 'flex-end', paddingHorizontal: 8, paddingBottom: 4 }}>
+            <InteractionAction label={tr('All computers')} onPress={openComputers} />
+          </View>
+        </If>
       </WorkspaceSurface>
       <WorkspaceSurface visible={() => !settingsOpened() && workspaceMode() === 'rooms'}>
         {runtime.renderView(configuration.rooms, roomWorkspaceView, {
@@ -870,6 +1172,62 @@ function App(
         },
         { loading: false },
       )}
+      <If when={connection()}>
+        <ConnectComputer
+          initial={connection()!}
+          close={() => connection.set(null)}
+          connect={async (input) => {
+            const root = await connectRoot(input);
+            if (!alive) return;
+            rootsRead++;
+            roots.update((current) => [
+              ...current.filter(({ rootId }) => rootId !== root.rootId),
+              root,
+            ]);
+            chooseTarget(root.rootId);
+            checkConnections();
+          }}
+        />
+      </If>
+      <If when={computersDialog()}>
+        <ModalDialog size="form" height={560} onCancel={() => computersDialog.set(false)}>
+          <DialogHeader title={tr('All computers')} />
+          {fleetSidebar(false, true)}
+          <DialogFooter>
+            <InteractionAction label={tr('Close')} onPress={() => computersDialog.set(false)} />
+          </DialogFooter>
+        </ModalDialog>
+      </If>
+      <HostProvider value={appHost}>
+        <Each of={picker() ? [picker()!] : []} key={(choice) => choice.instance}>
+          {(choice) => {
+            const { root, instance } = choice();
+            return (
+              <WorkspacePicker
+                instance={instance}
+                target={{
+                  name: root.name,
+                  hostFs: root.hostFs,
+                  manageLocations: root.kind === 'local',
+                  query: rootClient(root.rootId).query,
+                }}
+                current={() =>
+                  picker()?.instance === instance &&
+                  !blocked() &&
+                  !!roots().find(({ rootId }) => rootId === root.rootId)?.connected
+                }
+                close={(id) => {
+                  if (picker()?.instance !== id) return false;
+                  picker.set(null);
+                  return true;
+                }}
+                create={(workspace) => createScoped(root, workspace)}
+                changed={rootCatalog.refresh}
+              />
+            );
+          }}
+        </Each>
+      </HostProvider>
       <Toaster />
     </View>
   );

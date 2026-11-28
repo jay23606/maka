@@ -70,7 +70,7 @@ pub(super) async fn open(
     if record.outcome.is_some() {
         return Err("This system-permission request has already finished".into());
     }
-    let application = if system_permission::actions(&record, &owner.client.source().state_domain)
+    let application = if system_permission::actions(&record, &owner.client().source().state_domain)
         .iter()
         .any(|action| action == "reveal_application")
     {
@@ -99,7 +99,7 @@ pub(super) async fn open(
     .map_err(|error| error.to_string())?;
     let source = ApplicationClient::Permission(client);
     let preferences = owner
-        .client
+        .client()
         .query("settings", "assistantPreferences", serde_json::json!({}))
         .await?;
     let language = preferences

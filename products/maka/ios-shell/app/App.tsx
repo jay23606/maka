@@ -236,8 +236,7 @@ function MainTabShell() {
     scoped(
       rootId,
       hostName,
-      (await hostQuery<AgentObservation>('agent', 'observe', { sessionId }, undefined, rootId))
-        .session,
+      (await hostQuery<AgentObservation>('agent', 'observe', { sessionId }, rootId)).session,
     );
 
   const openConversation = (
