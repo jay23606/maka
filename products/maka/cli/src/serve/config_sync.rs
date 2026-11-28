@@ -30,7 +30,6 @@ use maka_agent_facts::{
     language::LanguagePreference,
 };
 use maka_config::ConfigurationStore;
-use maka_event_log::root::RootOwner;
 use maka_host_runtime::{
     HostError,
     application::host::{Client, Host},
@@ -52,7 +51,6 @@ use tokio_util::sync::CancellationToken;
 
 use super::super::mirror_sync::query;
 
-const DISABLED: &str = "shared-config.disabled";
 const ADOPTED: &str = "shared-config.json";
 const INTERVAL: Duration = Duration::from_secs(5);
 
@@ -64,25 +62,6 @@ struct Adopted {
     config: SharedConfig,
 }
 
-pub(crate) async fn set_enabled(owner: &RootOwner, enabled: bool) -> Result<(), HostError> {
-    let path = owner.canonical_path().join(DISABLED);
-    if enabled {
-        match tokio::fs::remove_file(path).await {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => Ok(result?),
-        }
-    } else {
-        tokio::task::spawn_blocking(move || -> io::Result<()> {
-            let file = tempfile::NamedTempFile::new_in(path.parent().expect("owned State Root"))?;
-            file.as_file().sync_all()?;
-            file.persist(path)?;
-            Ok(())
-        })
-        .await??;
-        Ok(())
-    }
-}
-
 pub(super) async fn run(
     host: &Arc<Host>,
     socket: &Path,
@@ -91,21 +70,10 @@ pub(super) async fn run(
     stop: &CancellationToken,
 ) {
     let root = host.root_owner();
-    let initial = async {
-        if tokio::fs::try_exists(root.canonical_path().join(DISABLED)).await? {
-            return Ok(None);
-        }
-        let adopted: Option<Adopted> = read(&root.canonical_path().join(ADOPTED)).await?;
-        Ok::<_, HostError>(Some(
-            adopted
-                .filter(|state| state.server_url == client.server_url())
-                .map(|state| state.adopted_revision),
-        ))
-    }
-    .await;
-    let mut revision = match initial {
-        Ok(Some(revision)) => revision,
-        Ok(None) => return,
+    let mut revision = match read::<Adopted>(&root.canonical_path().join(ADOPTED)).await {
+        Ok(adopted) => adopted
+            .filter(|state| state.server_url == client.server_url())
+            .map(|state| state.adopted_revision),
         Err(error) => {
             log::warn!("Could not read local shared configuration state: {error}");
             return;

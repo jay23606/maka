@@ -61,6 +61,8 @@ use uuid::Uuid;
 
 const TICKET_TTL: Duration = Duration::from_secs(60);
 const OFFER_TTL: Duration = Duration::from_secs(5);
+const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_PENDING_HANDSHAKES: usize = 32;
 const MAX_TICKETS: usize = 4096;
 type Tunnel = TokioIo<Upgraded>;
 
@@ -86,6 +88,7 @@ pub(in crate::maka_server) struct Gateway {
     tickets: Mutex<HashMap<TokenHash, Ticket>>,
     hosts: Mutex<HashMap<RootId, HostControl>>,
     pending: Mutex<HashMap<Uuid, Pending>>,
+    handshakes: Semaphore,
     bridges: Arc<Semaphore>,
     stop: CancellationToken,
     tasks: TaskTracker,
@@ -115,6 +118,7 @@ impl Gateway {
             tickets: Mutex::default(),
             hosts: Mutex::default(),
             pending: Mutex::default(),
+            handshakes: Semaphore::new(MAX_PENDING_HANDSHAKES),
             bridges: Arc::new(Semaphore::new(128)),
             stop,
             tasks: TaskTracker::new(),
@@ -368,6 +372,11 @@ async fn websocket(State(api): State<Api>, mut request: Request) -> ApiResult<Re
         .clone_from(request.headers());
     let response = create_response(&handshake.body(()).expect("valid handshake"))
         .map_err(|_| Error::Invalid("invalid WebSocket upgrade"))?;
+    // Leave listener capacity for the Host's stream attach and ordinary API calls.
+    let handshake_permit = gateway
+        .handshakes
+        .try_acquire()
+        .map_err(|_| Error::Unavailable("WebSocket handshake capacity reached"))?;
     let ticket = gateway.consume(request.uri().query())?;
     let root = ticket.root.clone();
     let principal = api
@@ -383,6 +392,7 @@ async fn websocket(State(api): State<Api>, mut request: Request) -> ApiResult<Re
         .try_acquire_owned()
         .map_err(|_| Error::Unavailable("WebSocket capacity reached"))?;
     let host = gateway.open(&ticket.root, principal).await?;
+    drop(handshake_permit);
     let upgrade = hyper::upgrade::on(&mut request);
     let stop = gateway.stop.clone();
     gateway.tasks.spawn(async move {
@@ -407,11 +417,11 @@ async fn bridge(upgrade: OnUpgrade, host: Tunnel) -> crate::Result<()> {
             match message? {
                 Message::Binary(data) => writer.write_all(&data).await?,
                 Message::Ping(_) | Message::Pong(_) => {}
-                Message::Close(_) => break,
+                Message::Close(_) => return Ok(true),
                 _ => return Err("WebSocket requires binary messages".into()),
             }
         }
-        Ok(())
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(false)
     };
     let to_browser = async {
         let mut buffer = [0; 16 * 1024];
@@ -425,10 +435,17 @@ async fn bridge(upgrade: OnUpgrade, host: Tunnel) -> crate::Result<()> {
                 .await?;
         }
     };
-    tokio::select! {
-        result = to_host => result,
-        result = to_browser => result,
+    let client_closed = tokio::select! {
+        result = to_host => result?,
+        result = to_browser => return result,
+    };
+    if client_closed {
+        // Tungstenite queues the reply on read. Reunite the socket to flush it
+        // without sending any binary frame left in the split sink.
+        let mut browser = send.reunite(receive).expect("matching WebSocket halves");
+        timeout(CLOSE_FLUSH_TIMEOUT, browser.flush()).await??;
     }
+    Ok(())
 }
 
 async fn host_control(State(api): State<Api>, mut request: Request) -> ApiResult<Response> {

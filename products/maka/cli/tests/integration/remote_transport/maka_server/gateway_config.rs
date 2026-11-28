@@ -40,7 +40,11 @@ use tokio::{
 };
 use tokio_tungstenite::{
     WebSocketStream,
-    tungstenite::{Message, handshake::client::generate_key, protocol::Role},
+    tungstenite::{
+        Message,
+        handshake::client::generate_key,
+        protocol::{CloseFrame, Role, frame::coding::CloseCode},
+    },
 };
 
 const ORIGIN: &str = "https://maka.example.test";
@@ -128,6 +132,10 @@ impl Server {
             .invite(&self.admin, &invite_request(InviteRole::Host))
             .await
             .unwrap();
+        output(self.join_command(sandbox, &invite.token, opt_out)).await
+    }
+
+    fn join_command(&self, sandbox: &Sandbox, token: &str, opt_out: bool) -> Command {
         let mut join = command(sandbox, "j");
         join.args([
             "host",
@@ -136,7 +144,7 @@ impl Server {
             "--cert-sha256",
             &self.pin,
             "--token",
-            &invite.token,
+            token,
             "--no-mirror",
             "--root",
         ])
@@ -144,7 +152,7 @@ impl Server {
         if opt_out {
             join.arg("--no-config-sync");
         }
-        output(join).await
+        join
     }
 
     async fn ticket(&self, token: &str, root: &str) -> String {
@@ -318,6 +326,28 @@ async fn https_web_ticket_routes_host_rpc_once_and_reports_offline() {
         );
         assert_eq!(status.pid.get(), host.id().unwrap());
         drop(websocket);
+
+        // Use an idle tunnel so the browser initiates the closing handshake.
+        let ticket = server.ticket(&joined.device_token, root).await;
+        let response = server.websocket(&ticket, ORIGIN).await;
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut websocket =
+            WebSocketStream::from_raw_socket(response.upgrade().await.unwrap(), Role::Client, None)
+                .await;
+        let close = CloseFrame {
+            code: CloseCode::Normal,
+            reason: "done".into(),
+        };
+        websocket
+            .send(Message::Close(Some(close.clone())))
+            .await
+            .unwrap();
+        let reply = timeout(Duration::from_secs(3), websocket.next())
+            .await
+            .unwrap();
+        assert_eq!(reply.unwrap().unwrap(), Message::Close(Some(close)));
+        drop(websocket);
+
         local.close().await.unwrap();
         stop(host).await;
 
@@ -367,6 +397,24 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
     timeout(Duration::from_secs(90), async {
         let sandbox = Sandbox::new().await.unwrap();
         let server = Server::start(&sandbox, false).await;
+        assert_eq!(
+            server.join(&sandbox, true).await["configSyncEnabled"],
+            false
+        );
+        let file = sandbox.root.join("maka-server.json");
+        let before = tokio::fs::read(&file).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&before).unwrap()["noConfigSync"],
+            true
+        );
+        let rejected = server
+            .join_command(&sandbox, "maka_invalid_invite", false)
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(!rejected.status.success());
+        assert_eq!(tokio::fs::read(&file).await.unwrap(), before);
         assert_eq!(
             server.join(&sandbox, false).await["configSyncEnabled"],
             true

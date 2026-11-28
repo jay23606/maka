@@ -33,6 +33,7 @@ use std::{
 };
 
 const FILE: &str = "maka-server.json";
+const LEGACY_CONFIG_OPTOUT: &str = "shared-config.disabled";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -45,6 +46,8 @@ pub(crate) struct Membership {
     pub(crate) relay_auth_token: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) no_mirror: bool,
+    #[serde(default)]
+    no_config_sync: Option<bool>,
     trust: Trust,
 }
 
@@ -74,6 +77,23 @@ impl Membership {
             Err(error) => return Err(error.into()),
         };
         Ok(Some(serde_json::from_slice(&data)?))
+    }
+
+    pub(crate) async fn config_sync_enabled(
+        &mut self,
+        owner: Arc<RootOwner>,
+    ) -> Result<bool, HostError> {
+        let legacy = owner.canonical_path().join(LEGACY_CONFIG_OPTOUT);
+        let legacy_disabled = tokio::fs::try_exists(&legacy).await?;
+        let disabled = self.no_config_sync.unwrap_or(legacy_disabled);
+        if legacy_disabled {
+            if self.no_config_sync.is_none() {
+                self.no_config_sync = Some(disabled);
+                self.persist(owner).await?;
+            }
+            tokio::fs::remove_file(legacy).await?;
+        }
+        Ok(!disabled)
     }
 
     pub(crate) fn client(&self) -> Result<MakaServerClient, HostError> {
@@ -174,6 +194,7 @@ pub(super) async fn join(
     invite: &str,
     name: String,
     no_mirror: bool,
+    no_config_sync: bool,
 ) -> Result<Membership, HostError> {
     let (root_id, identity) = identity(&owner).await?;
     let peer_id = identity.public_key().to_string();
@@ -194,6 +215,7 @@ pub(super) async fn join(
         joined,
     );
     membership.no_mirror = no_mirror;
+    membership.no_config_sync = Some(no_config_sync);
     membership.persist(owner).await?;
     if no_mirror {
         let cursor = client
@@ -260,6 +282,7 @@ fn membership(
         relay_urls: joined.relay_urls,
         relay_auth_token: joined.directory.relay_auth_token,
         no_mirror: false,
+        no_config_sync: Some(false),
         trust: trust.into(),
     }
 }

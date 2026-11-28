@@ -18,7 +18,7 @@
  */
 
 #[path = "config_sync.rs"]
-pub(crate) mod config_sync;
+mod config_sync;
 #[path = "web_gateway.rs"]
 mod web_gateway;
 
@@ -173,18 +173,24 @@ pub(super) async fn supervise_joined(
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     updates: mpsc::Receiver<ApplyRemoteAccess>,
     stop: CancellationToken,
-    membership: crate::server::Membership,
+    mut membership: crate::server::Membership,
     router: Arc<super::root_routes::DirectoryRouter>,
 ) {
     let host = &product.host;
-    let setup = membership
-        .verify_identity(
+    let setup = async {
+        membership.verify_identity(
             host.root_id(),
             &host.device_identity().public_key().to_string(),
-        )
-        .and_then(|()| membership.client());
+        )?;
+        let client = membership.client()?;
+        let config_sync_enabled = membership
+            .config_sync_enabled(host.root_owner().clone())
+            .await?;
+        Ok::<_, HostError>((client, config_sync_enabled))
+    }
+    .await;
     match setup {
-        Ok(client) => {
+        Ok((client, config_sync_enabled)) => {
             host.remote_access_reset(true, true);
             let (web_enabled, web_status) = tokio::sync::watch::channel(false);
             tokio::join!(
@@ -198,7 +204,12 @@ pub(super) async fn supervise_joined(
                     router,
                 ),
                 web_gateway::run(&client, &membership.host_token, ingress, web_status, &stop),
-                config_sync::run(host, socket, &client, &membership.host_token, &stop),
+                async {
+                    if config_sync_enabled {
+                        config_sync::run(host, socket, &client, &membership.host_token, &stop)
+                            .await;
+                    }
+                },
                 super::mirror_sync::run(product, socket, &client, &membership, &stop),
                 reject_managed_updates(updates, &stop),
             );

@@ -569,9 +569,16 @@ impl HostJoin {
         let name = self
             .name
             .unwrap_or_else(|| membership::root_name(owner.canonical_path()));
-        crate::serve::remote_access::config_sync::set_enabled(&owner, !self.no_config_sync).await?;
-        let result =
-            membership::join(owner, &client, trust, &self.token, name, self.no_mirror).await?;
+        let result = membership::join(
+            owner,
+            &client,
+            trust,
+            &self.token,
+            name,
+            self.no_mirror,
+            self.no_config_sync,
+        )
+        .await?;
         println!(
             "{}",
             json!({
