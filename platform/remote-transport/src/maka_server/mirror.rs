@@ -94,11 +94,11 @@ impl Store {
 }
 
 fn open_database(path: &Path) -> Result<Connection> {
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     let open = || -> rusqlite::Result<Option<Connection>> {
         let db = Connection::open(path)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
-        if version == VERSION {
+        if matches!(version, 2 | VERSION) {
             db.prepare("SELECT rowid FROM mirror_messages_fts LIMIT 0")?;
             Ok(Some(db))
         } else {
@@ -127,9 +127,18 @@ fn open_database(path: &Path) -> Result<Connection> {
     db.pragma_update(None, "journal_mode", "DELETE")?;
     db.pragma_update(None, "foreign_keys", true)?;
     db.pragma_update(None, "secure_delete", true)?;
-    if db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? != VERSION {
+    let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
+    if version != VERSION {
         let tx = db.transaction()?;
-        tx.execute_batch(include_str!("mirror/schema.sql"))?;
+        if version == 2 {
+            tx.execute_batch(
+                "ALTER TABLE mirror_roots ADD COLUMN list_revision TEXT NOT NULL DEFAULT '';
+                 UPDATE mirror_roots SET list_revision=lower(hex(randomblob(16)));
+                 PRAGMA user_version=3;",
+            )?;
+        } else {
+            tx.execute_batch(include_str!("mirror/schema.sql"))?;
+        }
         tx.commit()?;
     }
     Ok(db)
@@ -213,13 +222,15 @@ pub(in crate::maka_server) fn apply_push(
             if previous_cursor != current {
                 return Ok(MirrorPushed::CursorMismatch { cursor: current });
             }
-            if db.execute("DELETE FROM mirror_roots WHERE root_id=?1", [root])? != 0 {
-                advance_list_revision(db)?;
-            }
+            let removed = db.execute("DELETE FROM mirror_roots WHERE root_id=?1", [root])?;
             db.execute(
-                "INSERT INTO mirror_roots VALUES (?1, ?2, ?3, 0)",
+                "INSERT INTO mirror_roots (root_id,synced_cursor,last_synced_at_ms,mirror_enabled,list_revision)
+                 VALUES (?1,?2,?3,0,lower(hex(randomblob(16))))",
                 params![root, Uuid::new_v4().to_string(), now],
             )?;
+            if removed != 0 {
+                advance_list_revision(db, root)?;
+            }
             return Ok(MirrorPushed::Disabled);
         }
     };
@@ -233,7 +244,8 @@ pub(in crate::maka_server) fn apply_push(
         return Err(Error::Invalid("the mirror cursor must advance"));
     }
     db.execute(
-        "INSERT INTO mirror_roots VALUES (?1, ?2, ?3, 1)
+        "INSERT INTO mirror_roots (root_id,synced_cursor,last_synced_at_ms,mirror_enabled,list_revision)
+         VALUES (?1,?2,?3,1,lower(hex(randomblob(16))))
          ON CONFLICT(root_id) DO UPDATE SET synced_cursor=excluded.synced_cursor,
              last_synced_at_ms=excluded.last_synced_at_ms, mirror_enabled=1",
         params![root, cursor.to_string(), now],
@@ -242,7 +254,11 @@ pub(in crate::maka_server) fn apply_push(
     Ok(MirrorPushed::Applied { cursor })
 }
 
-fn advance_list_revision(db: &Connection) -> rusqlite::Result<()> {
+fn advance_list_revision(db: &Connection, root: &str) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE mirror_roots SET list_revision=lower(hex(randomblob(16))) WHERE root_id=?1",
+        [root],
+    )?;
     db.execute(
         "UPDATE mirror_list_revision SET revision=lower(hex(randomblob(16))) WHERE singleton=1",
         [],
@@ -344,7 +360,7 @@ fn apply_delta(db: &Connection, root: &str, delta: MirrorDelta) -> DbResult<()> 
         )? != 0;
     }
     if list_changed {
-        advance_list_revision(db)?;
+        advance_list_revision(db, root)?;
     }
     Ok(())
 }
@@ -469,12 +485,26 @@ pub(in crate::maka_server) fn list_sessions(
     filter: MirrorSessionFilter,
     hosts: Vec<MirrorHost>,
 ) -> DbResult<MirrorSessions> {
-    let revision: String = db.query_row(
-        "SELECT revision FROM mirror_list_revision WHERE singleton=1",
-        [],
-        |row| row.get(0),
-    )?;
-    let revision = Uuid::parse_str(&revision).map_err(|error| Error::Internal(error.into()))?;
+    let revision: Option<String> = match filter.root_id.as_ref() {
+        Some(root) => db
+            .query_row(
+                "SELECT list_revision FROM mirror_roots WHERE root_id=?1",
+                [root.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?,
+        None => Some(db.query_row(
+            "SELECT revision FROM mirror_list_revision WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?),
+    };
+    let revision = revision
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|error| Error::Internal(error.into()))?
+        .unwrap_or(Uuid::nil());
     if filter
         .cursor
         .as_ref()

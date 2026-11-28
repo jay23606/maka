@@ -366,6 +366,18 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                 .await
                 .unwrap();
             assert_eq!(page.sessions.len(), 1);
+            let global_filter = MirrorSessionFilter { limit: Some(1), ..Default::default() };
+            let global = client.mirror_sessions(&device_token, &global_filter).await.unwrap();
+            let revision = session_revision(&mac_client, &mac_room).await;
+            let renamed = call(&mac_client, "metadata", json!({
+                "sessionId": mac_room, "expectedRevision": revision,
+                "title": "Mac notes renamed", "labels": [],
+            })).await;
+            assert_eq!(renamed["kind"], "committed", "{renamed}");
+            eventually(|| async {
+                let transcript = client.mirror_transcript(&device_token, &mac, &mac_room).await.unwrap();
+                (transcript.entry.session.title == "Mac notes renamed").then_some(())
+            }).await;
             let second_page = client
                 .mirror_sessions(
                     &device_token,
@@ -383,6 +395,11 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                 page.sessions[0].session.session_id,
                 second_page.sessions[0].session.session_id
             );
+            let stale_global = client.mirror_sessions(&device_token, &MirrorSessionFilter {
+                cursor: global.next_cursor,
+                ..global_filter
+            }).await.unwrap_err();
+            assert!(stale_global.to_string().contains("409"), "{stale_global}");
             let reordered = &second_page.sessions[0].session.session_id;
             post(&linux_client, reordered, "Moved up in the mirror timeline").await;
             eventually(|| async {
@@ -486,7 +503,16 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
 
             let long = format!("{} endofhistory", "exact full body ".repeat(5000));
             while history_pushes.try_recv().is_ok() {}
-            let appended = post(&mac_client, &mac_room, &long).await;
+            let topic = call(&mac_client, "roomManage", json!({
+                "sessionId": mac_room, "action": {"kind": "set_topic", "topic": "New topic"}
+            })).await;
+            assert_eq!(topic, json!({"kind": "topic_updated", "topic": "New topic"}));
+            let before = client.mirror_transcript(&device_token, &mac, &mac_room).await.unwrap();
+            let reply = call(&mac_client, "send", json!({
+                "sessionId": mac_room, "replyTo": before.messages[0].message_id, "message": long,
+            })).await;
+            assert_eq!(reply["kind"], "posted", "{reply}");
+            let appended = reply["messageId"].as_str().unwrap();
             eventually(|| async {
                 let transcript = client
                     .mirror_transcript(&device_token, &mac, &mac_room)
@@ -500,7 +526,7 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                 .filter(|page| page.session_id == mac_room)
                 .flat_map(|page| page.messages)
                 .collect();
-            assert_eq!(parts.len(), 2, "the append must only publish the new message's two parts");
+            assert_eq!(parts.len(), 2, "topic changes must not republish previous messages");
             assert!(parts.iter().all(|part| part.message.message_id == appended));
 
             first.quit(&mut mac_client).await.unwrap();
@@ -572,6 +598,21 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                 2
             );
 
+            server.shutdown().await.unwrap();
+            let mirror_path = server_path.join("mirror.sqlite");
+            tokio::task::spawn_blocking(move || {
+                let db = rusqlite::Connection::open(mirror_path).unwrap();
+                db.execute_batch(
+                    "ALTER TABLE mirror_roots DROP COLUMN list_revision; PRAGMA user_version=2;",
+                ).unwrap();
+                db.close().unwrap();
+            }).await.unwrap();
+            let mut options = local_options(&server_path);
+            options.api_http = ready.api_http_addr;
+            let (server, _) = MakaServer::bind(options).await.unwrap();
+            let reopened = client.mirror_transcript(&device_token, &mac, &mac_room).await.unwrap();
+            assert!(!reopened.source_online);
+            assert_eq!(reopened.messages[1].body_text, long);
             server.shutdown().await.unwrap();
             tokio::fs::remove_file(server_path.join("mirror.sqlite"))
                 .await

@@ -20,6 +20,7 @@
 use super::{Publisher, Source, query};
 use maka_agent_api::contract::HistoryPage;
 use maka_agent_facts::{
+    durable::RunOwner,
     history::HistoryRowAddress,
     room::{RoomAuthor, RoomPosition},
 };
@@ -35,6 +36,7 @@ use maka_remote_transport::maka_server::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const BODY_PART_BYTES: usize = 64 * 1024;
@@ -56,10 +58,16 @@ struct Checkpoint {
 }
 
 pub(super) struct RoomHistory {
-    through: u64,
-    revision: u64,
+    cut: RoomCut,
     tail: Option<String>,
     count: u64,
+}
+
+#[derive(Clone, Copy)]
+struct RoomCut {
+    through: u64,
+    revision: u64,
+    amendments: [u8; 32],
 }
 
 pub(super) enum HistoryUpdate {
@@ -86,7 +94,7 @@ impl Publisher<'_> {
             }
             MirrorSessionKind::Room => {
                 let old = match old {
-                    Some(HistoryState::Room(old)) => Some(&*old),
+                    Some(HistoryState::Room(old)) => Some(old),
                     _ => None,
                 };
                 self.room_history(source, id, old).await
@@ -98,18 +106,28 @@ impl Publisher<'_> {
         &mut self,
         source: &Source<'_>,
         id: &str,
-        old: Option<&RoomHistory>,
+        mut old: Option<&mut RoomHistory>,
     ) -> Result<HistoryUpdate, HostError> {
         let rooms = RoomStore::new(source.data.clone(), source.owner.clone());
-        let (through, revision) = rooms.watch_watermark(id).await?;
-        if old.is_some_and(|history| history.through == through && history.revision == revision) {
+        let (cut, rewritten) = source
+            .data
+            .query(RoomChange {
+                owner: source.owner.clone(),
+                session: id.to_owned(),
+                previous: old.as_ref().map(|history| history.cut),
+            })
+            .await?;
+        let through = cut.through;
+        if let Some(history) = old
+            .as_mut()
+            .filter(|history| history.cut.through == through && !rewritten)
+        {
+            history.cut = cut;
             return Ok(HistoryUpdate::Unchanged);
         }
-        // The Room tail advances on posts; the revision also moves on edits and retractions.
-        let prefix =
-            old.filter(|history| history.through < through && history.revision == revision);
-        let mut count = prefix.map_or(0, |history| history.count);
-        let mut tail = prefix.and_then(|history| history.tail.clone());
+        let (mut count, mut tail) = old
+            .filter(|_| !rewritten)
+            .map_or((0, None), |history| (history.count, history.tail.clone()));
         let mut position =
             tail.clone()
                 .map_or(RoomPosition::Start, |message_id| RoomPosition::After {
@@ -153,8 +171,7 @@ impl Publisher<'_> {
             position = RoomPosition::After { message_id };
         }
         Ok(HistoryUpdate::Published(HistoryState::Room(RoomHistory {
-            through,
-            revision,
+            cut,
             tail,
             count,
         })))
@@ -329,6 +346,74 @@ fn split_body(mut part: MirrorMessagePart) -> Vec<MirrorMessagePart> {
         offset = end;
     }
     parts
+}
+
+struct RoomChange {
+    owner: RunOwner,
+    session: String,
+    previous: Option<RoomCut>,
+}
+
+impl Query for RoomChange {
+    type Output = (RoomCut, bool);
+
+    fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let (through, revision) = db
+            .query_row(
+                "SELECT COALESCE((SELECT MAX(sequence) FROM agent_room_messages
+                WHERE owner=?1 AND session=?2),0), revision
+             FROM agent_rooms WHERE owner=?1 AND session=?2",
+                params![owner, self.session],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(StoreError::SessionNotFound)?;
+        if let Some(old) = self
+            .previous
+            .filter(|old| old.revision == revision && old.through <= through)
+        {
+            return Ok((RoomCut { through, ..old }, false));
+        }
+
+        // The Room revision also tracks topic, roster and reply changes. Hash only edited
+        // bodies and tombstones, freezing the old prefix separately from newly appended rows.
+        let mut statement = db.prepare_cached(
+            "SELECT sequence, CASE WHEN deleted_at IS NULL THEN body_json END
+             FROM agent_room_messages WHERE owner=?1 AND session=?2
+               AND (edited_at IS NOT NULL OR deleted_at IS NOT NULL) ORDER BY sequence",
+        )?;
+        let mut rows = statement.query(params![owner, self.session])?;
+        let mut digest = Sha256::new();
+        let mut prefix = None;
+        while let Some(row) = rows.next()? {
+            let sequence: u64 = row.get(0)?;
+            if prefix.is_none() && self.previous.is_some_and(|old| sequence > old.through) {
+                prefix = Some(digest.clone().finalize().into());
+            }
+            let body: Option<&str> = row
+                .get_ref(1)?
+                .as_str_or_null()
+                .map_err(rusqlite::Error::from)?;
+            digest.update(sequence.to_le_bytes());
+            digest.update(body.map_or(0, |body| body.len() as u64 + 1).to_le_bytes());
+            if let Some(body) = body {
+                digest.update(body.as_bytes());
+            }
+        }
+        let amendments = digest.finalize().into();
+        let rewritten = self.previous.is_some_and(|old| {
+            old.through > through || old.amendments != prefix.unwrap_or(amendments)
+        });
+        Ok((
+            RoomCut {
+                through,
+                revision,
+                amendments,
+            },
+            rewritten,
+        ))
+    }
 }
 
 struct AgentChange {

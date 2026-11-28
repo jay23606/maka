@@ -27,7 +27,8 @@ CREATE TABLE mirror_roots (
     root_id TEXT PRIMARY KEY,
     synced_cursor TEXT NOT NULL,
     last_synced_at_ms INTEGER NOT NULL,
-    mirror_enabled INTEGER NOT NULL
+    mirror_enabled INTEGER NOT NULL,
+    list_revision TEXT NOT NULL
 ) STRICT;
 CREATE TABLE mirror_projects (
     root_id TEXT NOT NULL REFERENCES mirror_roots ON DELETE CASCADE,
@@ -105,4 +106,4 @@ END;
 CREATE TRIGGER mirror_body_delete AFTER DELETE ON mirror_messages BEGIN
     DELETE FROM mirror_messages_fts WHERE rowid=old.id;
 END;
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
