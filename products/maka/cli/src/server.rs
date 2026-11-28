@@ -27,7 +27,8 @@ use maka_remote_transport::{
     TlsTrust,
     maka_server::{
         InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerOptions,
-        MirrorSessionCursor, MirrorSessionFilter, PeerId, RootId,
+        MirrorSessionCursor, MirrorSessionFilter, PeerId, PublishConfig, RootId,
+        SHARED_CONFIG_BYTES, SharedConfig,
     },
     server::RelayTls,
 };
@@ -46,6 +47,9 @@ pub(super) enum ServerCommand {
     /// List or revoke enrolled devices.
     #[command(subcommand)]
     Devices(Devices),
+    /// Publish or read portable shared configuration.
+    #[command(subcommand)]
+    Config(ConfigCommand),
     /// List logical projects and their mirrored checkouts.
     Projects(DirectoryArgs),
     /// List mirrored conversations across Hosts.
@@ -64,6 +68,27 @@ pub(super) enum ServerCommand {
         query: String,
         #[arg(long)]
         limit: Option<u32>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(super) enum ConfigCommand {
+    /// Publish a portable JSON snapshot if the server revision matches.
+    Publish {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        expected_revision: u64,
+        /// JSON shared configuration bundle.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Read the latest shared configuration.
+    Show {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        since_revision: Option<u64>,
     },
 }
 
@@ -123,6 +148,9 @@ pub(super) struct ServerUp {
     /// Destination for JSON notification POSTs.
     #[arg(long)]
     notify_webhook: Option<reqwest::Url>,
+    /// Enable the HTTPS Web gateway and allow this browser Origin. Repeat to allow more.
+    #[arg(long)]
+    web_origin: Vec<String>,
     /// Also run the selected Host in this process.
     #[arg(long, requires = "root")]
     with_host: bool,
@@ -195,6 +223,9 @@ pub(super) struct HostJoin {
     /// Keep this Host's projects and sessions out of the server mirror.
     #[arg(long)]
     no_mirror: bool,
+    /// Disable automatic adoption of this server's shared configuration.
+    #[arg(long)]
+    no_config_sync: bool,
     #[command(flatten)]
     trust: TrustArgs,
 }
@@ -229,6 +260,48 @@ impl ServerCommand {
     pub async fn run(self) -> Result<(), HostError> {
         match self {
             Self::Up(args) => args.run().await,
+            Self::Config(ConfigCommand::Publish {
+                connection,
+                expected_revision,
+                file,
+            }) => {
+                use tokio::io::AsyncReadExt;
+                let client =
+                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let mut data = Vec::new();
+                tokio::fs::File::open(file)
+                    .await?
+                    .take((SHARED_CONFIG_BYTES + 1) as u64)
+                    .read_to_end(&mut data)
+                    .await?;
+                if data.len() > SHARED_CONFIG_BYTES {
+                    return Err("shared configuration exceeds maximum size".into());
+                }
+                let config: SharedConfig = serde_json::from_slice(&data)?;
+                let result = client
+                    .publish_config(
+                        &connection.token,
+                        &PublishConfig {
+                            expected_revision,
+                            config,
+                        },
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string(&result)?);
+                Ok(())
+            }
+            Self::Config(ConfigCommand::Show {
+                connection,
+                since_revision,
+            }) => {
+                let client =
+                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let result = client
+                    .latest_config(&connection.token, since_revision)
+                    .await?;
+                println!("{}", serde_json::to_string(&result)?);
+                Ok(())
+            }
             Self::Invite(args) => {
                 let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
                 let invite = client
@@ -396,20 +469,23 @@ impl ServerUp {
                 })?),
                 None => self.admin_token,
             };
-        let (server, ready) = MakaServer::bind(MakaServerOptions {
-            state_dir: self.state_dir,
-            relay_http: self.http,
-            relay_https: self.https,
-            quic: self.quic,
-            api_http: self.api_http,
-            api_https: self.api_https,
-            advertise_host: self.advertise_host,
-            credentials,
-            publish_pin: self.self_signed,
-            relay_auth_token: self.relay_auth_token,
-            admin_token,
-            notify_webhook: self.notify_webhook,
-        })
+        let (server, ready) = MakaServer::bind_with_web(
+            MakaServerOptions {
+                state_dir: self.state_dir,
+                relay_http: self.http,
+                relay_https: self.https,
+                quic: self.quic,
+                api_http: self.api_http,
+                api_https: self.api_https,
+                advertise_host: self.advertise_host,
+                credentials,
+                publish_pin: self.self_signed,
+                relay_auth_token: self.relay_auth_token,
+                admin_token,
+                notify_webhook: self.notify_webhook,
+            },
+            self.web_origin,
+        )
         .await?;
         let initialize_host = async {
             let mut event = serde_json::to_value(&ready)?;
@@ -493,6 +569,7 @@ impl HostJoin {
         let name = self
             .name
             .unwrap_or_else(|| membership::root_name(owner.canonical_path()));
+        crate::serve::remote_access::config_sync::set_enabled(&owner, !self.no_config_sync).await?;
         let result =
             membership::join(owner, &client, trust, &self.token, name, self.no_mirror).await?;
         println!(
@@ -503,6 +580,7 @@ impl HostJoin {
                 "serverUrl": result.server_url,
                 "relayUrls": result.relay_urls,
                 "mirrorEnabled": !result.no_mirror,
+                "configSyncEnabled": !self.no_config_sync,
             })
         );
         Ok(())

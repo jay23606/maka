@@ -333,6 +333,10 @@
       "platform/remote-transport/migrations/0001_directory.sql": {
         "version": 1,
         "sha384": "100b3ece2fbde69231191d5fce44ef2e3bea12a1ec79f590b34698997000e1b3825091ce2733664a49d4027d59116f5d"
+      },
+      "platform/remote-transport/migrations/0002_shared_config.sql": {
+        "version": 2,
+        "sha384": "8c9de59b2b5424d96874f402a578978628d475a00fa43d2ab91b48d798b4a62697a5fc7082d11578ae6e6b574b0ea301"
       }
     }
   }

@@ -17,6 +17,11 @@
  * under the License.
  */
 
+#[path = "config_sync.rs"]
+pub(crate) mod config_sync;
+#[path = "web_gateway.rs"]
+mod web_gateway;
+
 use maka_host_runtime::{
     HostError,
     application::host::{
@@ -181,8 +186,19 @@ pub(super) async fn supervise_joined(
     match setup {
         Ok(client) => {
             host.remote_access_reset(true, true);
+            let (web_enabled, web_status) = tokio::sync::watch::channel(false);
             tokio::join!(
-                sync_directory(host, &client, membership.clone(), ingress, &stop, router),
+                sync_directory(
+                    host,
+                    &client,
+                    membership.clone(),
+                    ingress.clone(),
+                    web_enabled,
+                    &stop,
+                    router,
+                ),
+                web_gateway::run(&client, &membership.host_token, ingress, web_status, &stop),
+                config_sync::run(host, socket, &client, &membership.host_token, &stop),
                 super::mirror_sync::run(product, socket, &client, &membership, &stop),
                 reject_managed_updates(updates, &stop),
             );
@@ -217,6 +233,7 @@ async fn sync_directory(
     client: &maka_remote_transport::maka_server::MakaServerClient,
     mut membership: crate::server::Membership,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
+    web_enabled: tokio::sync::watch::Sender<bool>,
     stop: &CancellationToken,
     router: Arc<super::root_routes::DirectoryRouter>,
 ) {
@@ -247,7 +264,10 @@ async fn sync_directory(
         };
         let result = async {
             let update = update?;
-            let revision = if request.since_revision != Some(update.directory_revision)
+            let web = update.web_gateway && client.supports_web_host_streams();
+            let web_changed = *web_enabled.borrow() != web;
+            let revision = if web_changed
+                || request.since_revision != Some(update.directory_revision)
                 || matches!(update.update_kind, DirectoryUpdateKind::Snapshot)
             {
                 let mut directory = tokio::select! {
@@ -260,11 +280,16 @@ async fn sync_directory(
                     .into_iter()
                     .map(|peer| PeerId::new(peer.into()))
                     .collect::<Result<Vec<_>, _>>()?;
-                let devices = directory
+                let mut devices = directory
                     .authorized_devices
                     .into_iter()
                     .map(|device| PeerId::new(device.peer_id.into()))
                     .collect::<Result<Vec<_>, _>>()?;
+                if web {
+                    devices.push(PeerId::new(
+                        maka_remote_transport::maka_server::WEB_ADMIN_PEER.into(),
+                    )?);
+                }
                 directory.hosts.retain(|host| {
                     !revoked
                         .iter()
@@ -277,6 +302,9 @@ async fn sync_directory(
             } else {
                 update.directory_revision
             };
+            if web_changed {
+                web_enabled.send_replace(web);
+            }
 
             let changed = membership
                 .refresh_relays(

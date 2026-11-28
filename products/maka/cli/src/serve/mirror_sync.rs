@@ -678,7 +678,7 @@ async fn approvals(
     ))
 }
 
-async fn query<T: DeserializeOwned>(
+pub(super) async fn query<T: DeserializeOwned>(
     client: &Client,
     method: &str,
     input: Value,

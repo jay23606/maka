@@ -158,7 +158,7 @@ impl Host {
         Self::spawn_command(command_for(executable, home, workspace), root)
     }
 
-    fn spawn_command(mut command: Command, root: &std::path::Path) -> Result<Self> {
+    pub fn spawn_command(mut command: Command, root: &std::path::Path) -> Result<Self> {
         command.args(["host", "serve", "--root"]).arg(root);
         let mut host = Self::spawn_service(command)?;
         host.root = Some(root.to_path_buf());

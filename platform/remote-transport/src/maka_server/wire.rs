@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct RootId(String);
 
@@ -268,6 +268,8 @@ pub enum DirectoryUpdateKind {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Heartbeat {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web_gateway: bool,
     pub update_kind: DirectoryUpdateKind,
     pub directory_revision: u64,
     pub relay_urls: Vec<RelayEndpoint>,
@@ -299,3 +301,11 @@ pub struct Notification {
 mod mirror;
 pub(super) use mirror::MIRROR_PUSH_BYTES;
 pub use mirror::*;
+
+mod config;
+pub(super) use config::MAX_CONFIG_REVISION;
+pub use config::*;
+
+mod web;
+pub use web::*;
+pub(super) use web::{WEB_HOST_CONTROL_PATH, WEB_HOST_STREAM_PATH, WEB_HOST_UPGRADE};
