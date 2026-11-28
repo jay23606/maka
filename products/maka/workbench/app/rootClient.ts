@@ -19,6 +19,7 @@
 
 import { host } from 'maka/host';
 import type { Method, Input, Output } from './host';
+import type { RootMutationReply, RootWrite, RootWriteMethod } from './rootWrites';
 import type { RootInfo } from './scopedRoots';
 
 type Endpoint = 'agent' | 'settings';
@@ -37,6 +38,16 @@ export type RootSubscription<T> = {
 export const listRoots = () => host.listRoots() as Promise<RootInfo[]>;
 export const connectRoot = (input: ConnectRoot) => host.connectRoot(input) as Promise<RootInfo>;
 
+export function mutateRoot<M extends RootWriteMethod>(write: RootWrite<M>) {
+  return host.rootMutate(
+    write.rootId,
+    write.operationId,
+    'agent',
+    write.method,
+    write.input,
+  ) as Promise<RootMutationReply<M>>;
+}
+
 export function rootClient(rootId: string) {
   return {
     query<E extends Endpoint, M extends Method<E, 'query'>>(
@@ -45,12 +56,6 @@ export function rootClient(rootId: string) {
       input: Input<E, M>,
     ): Promise<Output<E, M>> {
       return host.rootQuery(rootId, endpoint, method, input) as Promise<Output<E, M>>;
-    },
-    mutate<M extends Method<'agent', 'mutation'>>(
-      method: M,
-      input: Input<'agent', M>,
-    ): Promise<Output<'agent', M>> {
-      return host.rootMutate(rootId, 'agent', method, input) as Promise<Output<'agent', M>>;
     },
     subscribe<M extends Method<'agent', 'subscription'>>(
       method: M,

@@ -20,7 +20,9 @@
 //! View-independent Maka calls. The launcher retains this scope until `close` succeeds.
 mod fleet;
 mod journal;
-pub use fleet::{FleetClient, RootInfo, RootKind, RootScope, RootSubscription, WebSocketRoot};
+pub use fleet::{
+    FleetClient, RootInfo, RootKind, RootMutation, RootScope, RootSubscription, WebSocketRoot,
+};
 pub use journal::{
     Draft, DraftAttachment, DraftEdit, DraftKey, DraftReference, Journal, Operation, RecentModel,
     RecentWorkspace, UploadReference,

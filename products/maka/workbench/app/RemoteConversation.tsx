@@ -27,6 +27,8 @@ import type {
   AgentSession,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { rootClient, type RootSubscription } from './rootClient';
+import type { Output } from './host';
+import type { RootWrites } from './rootWrites';
 import { checkoutPath, type RootInfo, type ScopedSessionRef } from './scopedRoots';
 import { InteractionAction, InteractionComposer } from './InteractionComposer';
 import { RemoteFiles } from './RemoteFiles';
@@ -51,10 +53,14 @@ export function RemoteConversation(props: {
   blocked(): boolean;
   draft(): string;
   edit(text: string): void;
+  completeSend(message: string, result: Output<'agent', 'send'>): void;
   sending(): boolean;
   setSending(value: boolean): void;
   setTitle(title: string): void;
   checkConnection(): void;
+  sends: RootWrites<'send'>;
+  approvals: RootWrites<'respond'>;
+  writesChanged(): number;
 }) {
   const { rootId, sessionId } = props.session;
   const host = rootClient(rootId);
@@ -178,29 +184,61 @@ export function RemoteConversation(props: {
     }
     throw new UiError('Choose a default model on {computer}.', { computer: props.root.name });
   };
+  const retainedSend = () => {
+    props.writesChanged();
+    return props.sends.get(rootId, sessionId);
+  };
+  const sending = () => {
+    const retained = retainedSend();
+    return props.sending() || (retained !== undefined && props.sends.running(retained));
+  };
+  const retryApprovals = () => {
+    props.writesChanged();
+    return props.approvals
+      .all()
+      .filter(
+        (write) =>
+          write.rootId === rootId &&
+          write.input.sessionId === sessionId &&
+          !props.approvals.running(write),
+      );
+  };
+  const retryApproval = async (requestId: string) => {
+    actionError.set('');
+    try {
+      const result = await props.approvals.retry(rootId, requestId);
+      if (!alive) return;
+      if (result.kind !== 'recorded') throw new UiError('Could not submit the answer.');
+      void refresh();
+    } catch (reason) {
+      if (alive) actionError.set(errorText(reason, 'Could not submit the answer.'));
+      props.checkConnection();
+    }
+  };
   const send = async () => {
-    const draft = props.draft();
-    const message = draft.trim();
-    if (!message || !session() || props.sending() || props.blocked() || failure()) return;
+    const original = retainedSend();
+    const message = original?.input.message ?? props.draft().trim();
+    if (!message || !session() || sending() || props.blocked() || failure()) return;
     props.setSending(true);
     actionError.set('');
     try {
-      const selected = await backend();
-      if (!alive || props.blocked()) return;
-      const result = await host.mutate('send', {
-        sessionId,
-        message,
-        backend: selected,
-        attachments: [],
-        expectedRunId: null,
-        delivery: 'queue',
-      });
-      if (result.sessionId !== sessionId || result.kind === 'not_your_worker')
-        throw new UiError('Could not send the message.');
-      if (result.kind === 'rejected') throw new UiError('Message was not sent.');
-      if (props.draft() === draft) props.edit('');
+      const result = await (async () => {
+        if (original) return props.sends.retry(rootId, sessionId);
+        const selected = await backend();
+        if (!alive || props.blocked()) return;
+        return props.sends.start(rootId, sessionId, {
+          sessionId,
+          message,
+          backend: selected,
+          attachments: [],
+          expectedRunId: null,
+          delivery: 'queue',
+        });
+      })();
+      if (result) props.completeSend(message, result);
     } catch (reason) {
       if (alive) actionError.set(errorText(reason, 'Could not send the message.'));
+      props.checkConnection();
     } finally {
       props.setSending(false);
     }
@@ -269,8 +307,17 @@ export function RemoteConversation(props: {
                       root={host}
                       sessionId={sessionId}
                       requestId={entry().requestId}
-                      confirming={() => props.blocked() || !!failure()}
-                      control={(_, input) => host.mutate('respond', input)}
+                      confirming={() => {
+                        props.writesChanged();
+                        return (
+                          props.blocked() ||
+                          !!failure() ||
+                          props.approvals.get(rootId, entry().requestId) !== undefined
+                        );
+                      }}
+                      control={(_, input) =>
+                        props.approvals.start(rootId, entry().requestId, input)
+                      }
                       focusComposer={() => {}}
                     />
                   }
@@ -281,6 +328,20 @@ export function RemoteConversation(props: {
                     })}
                   </Text>
                 </If>
+              </View>
+            )}
+          </Each>
+          <Each of={retryApprovals()} key={(write) => write.operationId}>
+            {(write) => (
+              <View style={{ gap: 4 }}>
+                <Text style={{ ...captionTextStyle, color: C.secondary }}>
+                  {tr('Approval on {computer}', { computer: props.root.name })}
+                </Text>
+                <InteractionAction
+                  label={tr('Retry')}
+                  disabled={props.blocked() || !!failure()}
+                  onPress={() => void retryApproval(write().input.requestId)}
+                />
               </View>
             )}
           </Each>
@@ -298,10 +359,14 @@ export function RemoteConversation(props: {
           style={inputTextStyle}
         />
         <InteractionAction
-          label={tr('Send')}
+          label={retainedSend() ? tr('Retry message') : tr('Send')}
           primary
           disabled={
-            !session() || !props.draft().trim() || props.sending() || props.blocked() || !!failure()
+            !session() ||
+            (!retainedSend() && !props.draft().trim()) ||
+            sending() ||
+            props.blocked() ||
+            !!failure()
           }
           onPress={() => void send()}
         />

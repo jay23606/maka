@@ -56,6 +56,7 @@ export function RootSidebar(props: {
   open(ref: ScopedSessionRef): void;
   newConversation(): void;
   creating(): boolean;
+  retryCreation(): boolean;
   connect(): void;
   reconnect(root: RootInfo): void;
   refreshRoots(): void;
@@ -139,7 +140,7 @@ export function RootSidebar(props: {
         </Text>
       </If>
       <InteractionAction
-        label={tr('New conversation')}
+        label={props.retryCreation() ? tr('Retry') : tr('New conversation')}
         disabled={
           props.creating() ||
           !props.target()?.connected ||

@@ -31,7 +31,7 @@ use maka_remote_client::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     future::Future,
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
@@ -93,6 +93,84 @@ impl Registration {
 struct RemoteMutations {
     router: FleetRouter,
     journal: PendingOperationJournal,
+    active: StdMutex<HashSet<Uuid>>,
+}
+
+struct ActiveMutation<'a> {
+    active: &'a StdMutex<HashSet<Uuid>>,
+    id: Uuid,
+}
+
+impl Drop for ActiveMutation<'_> {
+    fn drop(&mut self) {
+        self.active.lock().unwrap().remove(&self.id);
+    }
+}
+
+pub enum RootMutation {
+    Returned(Value),
+    Rejected(String),
+}
+
+impl RemoteMutations {
+    async fn mutate(
+        &self,
+        calls: &RemoteCallHandle,
+        id: Uuid,
+        endpoint: &str,
+        method: &str,
+        input: Value,
+    ) -> Result<RootMutation> {
+        if !self.active.lock().unwrap().insert(id) {
+            return Err(error(RemoteClientError::OperationInProgress(id)));
+        }
+        let _active = ActiveMutation {
+            active: &self.active,
+            id,
+        };
+        let result = self
+            .router
+            .call_remote_idempotent(
+                calls,
+                id,
+                "workbench",
+                (endpoint, method, input),
+                maka_remote_client::Attachments::new(),
+                |_| std::future::ready(()),
+            )
+            .await;
+        let result = match result {
+            // begin() has already checked the Root, method and input against the journal.
+            Err(
+                RemoteClientError::OperationInProgress(_)
+                | RemoteClientError::OperationNeedsReconciliation(_),
+            ) => {
+                self.router
+                    .reconcile_remote(calls, id, "receipts", true)
+                    .await
+            }
+            result => result,
+        };
+        let result = match result {
+            Err(RemoteClientError::MutationCleanup {
+                diagnostic, result, ..
+            }) => {
+                eprintln!(
+                    "Remote Root '{}' operation {id} cleanup failed: {diagnostic}",
+                    calls.root_id()
+                );
+                *result
+            }
+            result => result,
+        };
+        match result {
+            Ok(value) => Ok(RootMutation::Returned(value)),
+            Err(RemoteClientError::HostRejected(diagnostic)) => {
+                Ok(RootMutation::Rejected(diagnostic))
+            }
+            Err(cause) => Err(error(cause)),
+        }
+    }
 }
 
 struct RemoteRoot {
@@ -292,17 +370,19 @@ impl FleetClient {
         Ok(())
     }
 
-    async fn mutations(&self) -> Result<&FleetRouter> {
-        let mutations = self
-            .mutations
+    async fn mutations(&self) -> Result<&RemoteMutations> {
+        self.mutations
             .get_or_try_init(|| async {
                 let path = self.local.0.journal.path().with_extension("remote.sqlite");
                 let journal = PendingOperationJournal::open(path).await.map_err(error)?;
                 let router = FleetRouter::new(journal.clone());
-                Ok::<_, String>(RemoteMutations { router, journal })
+                Ok(RemoteMutations {
+                    router,
+                    journal,
+                    active: StdMutex::default(),
+                })
             })
-            .await?;
-        Ok(&mutations.router)
+            .await
     }
 }
 
@@ -330,13 +410,14 @@ impl RootScope<'_> {
         }
     }
 
+    /// Reuse the same ID and input to retrieve or reconcile an interrupted remote write.
     pub async fn mutate(
         &self,
         id: Uuid,
         endpoint: &str,
         method: &str,
         input: Value,
-    ) -> Result<Value> {
+    ) -> Result<RootMutation> {
         if id.is_nil() {
             return Err("operation ID must not be nil".into());
         }
@@ -366,21 +447,15 @@ impl RootScope<'_> {
                         .await?
                 };
                 mutation.prepare().await?;
-                mutation_output(mutation.confirm().await?)
+                mutation_output(mutation.confirm().await?).map(RootMutation::Returned)
             }
-            Target::Remote(fleet, root) => fleet
-                .mutations()
-                .await?
-                .call_remote_idempotent(
-                    &root.calls,
-                    id,
-                    "workbench",
-                    (endpoint, method, input),
-                    maka_remote_client::Attachments::new(),
-                    |_| std::future::ready(()),
-                )
-                .await
-                .map_err(error),
+            Target::Remote(fleet, root) => {
+                fleet
+                    .mutations()
+                    .await?
+                    .mutate(&root.calls, id, endpoint, method, input)
+                    .await
+            }
         }
     }
 

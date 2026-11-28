@@ -75,17 +75,18 @@ import { createWorkbenchPlugins, type PanelRoute } from './plugins/context';
 import { PluginPanel } from './plugins/PluginPanel';
 import { Toaster } from './Feedback';
 import { ConversationSkeleton, SidebarListSkeleton } from './Loading';
-import { currentLocale, tr } from './locale';
+import { currentLocale, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
 import { bodyTextStyle, C, controlFocusStyle, controlHoverStyle, controlStyle, radius } from './ui';
-import { createHost, HostProvider, uiHost } from './host';
+import { createHost, HostProvider, uiHost, type Output } from './host';
 import { InteractionAction } from './InteractionComposer';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { RemoteConversation } from './RemoteConversation';
 import { ConnectComputer, RootSidebar } from './RootSidebar';
 import { WorkspacePicker } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
-import { connectRoot, listRoots, rootClient } from './rootClient';
+import { connectRoot, listRoots, mutateRoot, rootClient } from './rootClient';
+import { createRootWrites, rootWrite } from './rootWrites';
 import {
   creationTarget,
   sessionKey,
@@ -160,8 +161,36 @@ function App(
     connection.set(root?.kind === 'remote' ? { rootId: root.rootId, name: root.name } : {});
   const picker = signal<{ root: RootInfo; instance: number } | null>(null);
   const creating = signal(false);
+  const writesChanged = signal(0);
+  const onWritesChanged = () => writesChanged.update((version) => version + 1);
+  const creates = createRootWrites('create', mutateRoot, onWritesChanged);
+  const sends = createRootWrites('send', mutateRoot, onWritesChanged);
+  const approvals = createRootWrites('respond', mutateRoot, onWritesChanged);
+  const retryCreation = () => {
+    writesChanged();
+    const root = target();
+    return root !== undefined && creates.get(root.rootId, 'create') !== undefined;
+  };
   const drafts = signal(new Map<string, string>());
   const sending = signal(new Set<string>());
+  const editRemoteDraft = (key: string, value: string) =>
+    drafts.update((previous) => {
+      const next = new Map(previous);
+      if (value) next.set(key, value);
+      else next.delete(key);
+      return next;
+    });
+  const completeRemoteSend = (
+    ref: ScopedSessionRef,
+    message: string,
+    result: Output<'agent', 'send'>,
+  ) => {
+    if (result.sessionId !== ref.sessionId || result.kind === 'not_your_worker')
+      throw new UiError('Could not send the message.');
+    if (result.kind === 'rejected') throw new UiError('Message was not sent.');
+    const key = sessionKey(ref);
+    if (drafts().get(key)?.trim() === message) editRemoteDraft(key, '');
+  };
   const sidebarExpanded = signal(saved?.sidebarExpanded ?? true);
   const workspaceMode = signal<'conversations' | 'rooms'>(saved?.workspaceMode ?? 'conversations');
   const roomWorkspace = signal<RoomWorkspaceHandle | null>(null);
@@ -476,31 +505,31 @@ function App(
     }
   };
   const openSession = async (id: string | null): Promise<boolean> => {
-    if (id !== null) {
-      if ((await session()?.kind(id)) === 'room') {
-        if (!(await roomWorkspace()?.open(id))) return false;
-        return switchWorkspace('rooms');
-      }
-    }
-    await roomWorkspace()?.flush();
-    if (!alive || blocked() || !(await releaseAssistant(id))) return false;
-    // A conversation is open in one pane at a time; selecting a side one moves it here.
-    const from = id === null ? undefined : sideFor(id);
-    if (from && !(await openSide(from, null))) return false;
-    if (id !== null && sideCard()?.pane()?.id() === id && !(await closeSideCard())) return false;
+    // Hidden local workspace recovery can ask to clear its own selection.
+    if (id === null && remote() !== null) return false;
     const generation = ++navigationGeneration;
+    const current = () => alive && !blocked() && generation === navigationGeneration;
+    if (!current()) return false;
     const original = selected();
     const owner = session();
     try {
+      if (id !== null) {
+        const kind = await owner?.kind(id);
+        if (!current()) return false;
+        if (kind === 'room') {
+          if (!(await roomWorkspace()?.open(id)) || !current()) return false;
+          return switchWorkspace('rooms', current);
+        }
+      }
+      await roomWorkspace()?.flush();
+      if (!current() || !(await releaseAssistant(id)) || !current()) return false;
+      // A conversation is open in one pane at a time; selecting a side one moves it here.
+      const from = id === null ? undefined : sideFor(id);
+      if (from && (!(await openSide(from, null)) || !current())) return false;
+      if (id !== null && sideCard()?.pane()?.id() === id && !(await closeSideCard())) return false;
+      if (!current()) return false;
       if (id !== original && owner && !(await owner.leave())) return false;
-      if (
-        !alive ||
-        blocked() ||
-        generation !== navigationGeneration ||
-        selected() !== original ||
-        (id !== null && openElsewhere(id))
-      )
-        return false;
+      if (!current() || selected() !== original || (id !== null && openElsewhere(id))) return false;
       batch(() => {
         settingsOpened.set(false);
         workspaceMode.set('conversations');
@@ -546,19 +575,31 @@ function App(
       if (localRoot()) chooseTarget(localRoot()!.rootId);
     });
   };
-  const createScoped = async (root: RootInfo, workspace: AgentWorkspaceSelection) => {
+  const createScoped = async (
+    root: RootInfo,
+    workspace?: AgentWorkspaceSelection,
+    navigation = navigationGeneration,
+  ) => {
     if (creating() || blocked() || !roots().find(({ rootId }) => rootId === root.rootId)?.connected)
       return;
     creating.set(true);
-    const navigation = navigationGeneration;
     try {
-      const result = await rootClient(root.rootId).mutate('create', {
-        kind: 'agent',
-        automaticTitle: true,
-        title: tr('New conversation'),
-        labels: [],
-        workspace,
-      });
+      const { rootId } = root;
+      const result = await (async () => {
+        if (creates.get(rootId, 'create')) return creates.retry(rootId, 'create');
+        if (!workspace) throw new UiError('Could not open the conversation.');
+        const input = {
+          kind: 'agent' as const,
+          automaticTitle: true,
+          title: tr('New conversation'),
+          labels: [],
+          workspace,
+        };
+        if (root.kind === 'remote') return creates.start(rootId, 'create', input);
+        const reply = await mutateRoot(rootWrite(rootId, 'create', input));
+        if (reply.kind === 'rejected') throw new Error(reply.error);
+        return reply.value;
+      })();
       if (result.kind !== 'created') throw new UiError('Could not open the conversation.');
       if (alive && navigation === navigationGeneration)
         await openScoped({ rootId: root.rootId, sessionId: result.session.id });
@@ -571,6 +612,36 @@ function App(
     } finally {
       creating.set(false);
     }
+  };
+  const resumeRootWrites = (root: RootInfo, navigation: number) => {
+    const { rootId } = root;
+    const report = (fallback: MessageKey) => (reason: unknown) => {
+      if (alive)
+        toast.show({
+          tone: 'danger',
+          message: renderText(errorText(reason, fallback)),
+        });
+    };
+    for (const write of sends.all()) {
+      if (write.rootId !== rootId || sends.running(write)) continue;
+      const { sessionId, message } = write.input;
+      void sends
+        .retry(rootId, sessionId)
+        .then((result) => {
+          if (alive) completeRemoteSend({ rootId, sessionId }, message, result);
+        })
+        .catch(report('Could not send the message.'));
+    }
+    for (const write of approvals.all()) {
+      if (write.rootId !== rootId || approvals.running(write)) continue;
+      void approvals
+        .retry(rootId, write.input.requestId)
+        .then((result) => {
+          if (result.kind !== 'recorded') throw new UiError('Could not submit the answer.');
+        })
+        .catch(report('Could not submit the answer.'));
+    }
+    if (creates.get(rootId, 'create')) void createScoped(root, undefined, navigation);
   };
   let pickerInstance = 0;
   const newScoped = () => {
@@ -585,6 +656,10 @@ function App(
     )
       return;
     computersDialog.set(false);
+    if (retryCreation()) {
+      void createScoped(root);
+      return;
+    }
     const chosen = checkout();
     if (chosen?.rootId === root.rootId) {
       const { path, projectId } = chosen;
@@ -714,7 +789,11 @@ function App(
   const sidebarHover = createSidebarHover(
     () => !sidebarExpanded() && conversationPaneVisible() && !blocked(),
   );
-  const switchWorkspace = async (mode: 'conversations' | 'rooms') => {
+  const localSessionMounted = signal(false);
+  effect(() => {
+    if (shell.visible()) localSessionMounted.set(true);
+  });
+  const switchWorkspace = async (mode: 'conversations' | 'rooms', current = () => !blocked()) => {
     if (blocked()) return false;
     if (mode === workspaceMode()) return true;
     if (workspaceMode() === 'rooms') await roomWorkspace()?.flush();
@@ -726,6 +805,7 @@ function App(
       ];
       if ((await Promise.all(panes.map((pane) => pane?.leave()))).includes(false)) return false;
     }
+    if (!current()) return false;
     batch(() => {
       settingsOpened.set(false);
       workspaceMode.set(mode);
@@ -878,6 +958,7 @@ function App(
         newScoped();
       }}
       creating={creating}
+      retryCreation={retryCreation}
       connect={() => {
         computersDialog.set(false);
         showConnect();
@@ -994,17 +1075,19 @@ function App(
           }
         >
           <WorkspaceSurface visible={() => remote() === null}>
-            {runtime.renderView(
-              configuration.session,
-              conversationSessionView,
-              {
-                shell,
-                attach(handle) {
-                  if (session() !== handle) session.set(handle);
+            <If when={localSessionMounted()}>
+              {runtime.renderView(
+                configuration.session,
+                conversationSessionView,
+                {
+                  shell,
+                  attach(handle) {
+                    if (session() !== handle) session.set(handle);
+                  },
                 },
-              },
-              { loading: () => <ConversationSkeleton /> },
-            )}
+                { loading: () => <ConversationSkeleton /> },
+              )}
+            </If>
           </WorkspaceSurface>
           <HostProvider value={appHost}>
             <Each of={remote() ? [remote()!] : []} key={sessionKey}>
@@ -1049,15 +1132,12 @@ function App(
                       }}
                       setTitle={remoteTitle.set}
                       checkConnection={checkConnections}
+                      sends={sends}
+                      approvals={approvals}
+                      writesChanged={writesChanged}
                       draft={() => drafts().get(key) ?? ''}
-                      edit={(value) =>
-                        drafts.update((previous) => {
-                          const next = new Map(previous);
-                          if (value) next.set(key, value);
-                          else next.delete(key);
-                          return next;
-                        })
-                      }
+                      edit={(value) => editRemoteDraft(key, value)}
+                      completeSend={(message, result) => completeRemoteSend(ref(), message, result)}
                       sending={() => sending().has(key)}
                       setSending={(value) =>
                         sending.update((previous) => {
@@ -1177,6 +1257,7 @@ function App(
           initial={connection()!}
           close={() => connection.set(null)}
           connect={async (input) => {
+            const navigation = navigationGeneration;
             const root = await connectRoot(input);
             if (!alive) return;
             rootsRead++;
@@ -1186,6 +1267,7 @@ function App(
             ]);
             chooseTarget(root.rootId);
             checkConnections();
+            resumeRootWrites(root, navigation);
           }}
         />
       </If>

@@ -44,7 +44,7 @@ pub use permission_window::SystemPermissionWindow;
 pub use roots::{ConnectRoot, RootInfo, RootKind, RootSubscription};
 
 use maka_app_client::{
-    Client, FleetClient, RootId, Subscription, SubscriptionEvent, WebSocketRoot,
+    Client, FleetClient, RootId, RootMutation, Subscription, SubscriptionEvent, WebSocketRoot,
 };
 use maka_plugin_core::contract::{Contract, Interface};
 use maka_plugin_core::operation::OperationResult;
@@ -499,9 +499,11 @@ impl ApplicationHost {
         .await
     }
 
+    /// Repeat with the original ID and input to reconcile a remote write.
     pub async fn root_mutate(
         this: Instance<Self>,
         root_id: String,
+        operation_id: String,
         endpoint: String,
         method: String,
         input: JsonValue,
@@ -511,14 +513,22 @@ impl ApplicationHost {
         let root_id = root_id
             .parse::<RootId>()
             .map_err(|error| error.to_string())?;
-        let id = Uuid::new_v4();
+        let id = Uuid::parse_str(&operation_id).map_err(|error| error.to_string())?;
         execute(owner.clone(), async move {
-            owner
+            let result = owner
                 .fleet
                 .root(&root_id)?
                 .mutate(id, &endpoint, &method, input)
                 .await
-                .map_err(|error| format!("Root '{root_id}' operation {id}: {error}"))
+                .map_err(|error| format!("Root '{root_id}' operation {id}: {error}"))?;
+            Ok(match result {
+                RootMutation::Returned(value) => {
+                    serde_json::json!({"kind": "returned", "value": value})
+                }
+                RootMutation::Rejected(error) => {
+                    serde_json::json!({"kind": "rejected", "error": error})
+                }
+            })
         })
         .await
     }

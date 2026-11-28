@@ -114,6 +114,10 @@ mod tests {
         pub fn system_locale(&self) -> String {
             "en".into()
         }
+
+        pub fn list_roots(&self) -> Vec<crate::bindings::RootInfo> {
+            vec![]
+        }
     }
 
     fn fixture(entry: &str) -> nsh_testing::Headless {
@@ -122,6 +126,20 @@ mod tests {
             Size::new(px(480.0), px(200.0)),
             true,
         )
+    }
+
+    #[test]
+    fn restored_remote_session_survives_the_local_recent_workspace() {
+        let mut app = headless_fixture(
+            "tests/fixtures/restored-remote-session.tsx",
+            Size::new(px(1050.0), px(650.0)),
+            true,
+        );
+        app.wait_for("text:The computer is unavailable.").unwrap();
+        assert!(!app.shows("text:Recent local workspace"));
+        app.press("role:button[This computer]").unwrap();
+        app.wait_for("text:Recent local workspace").unwrap();
+        assert!(!app.shows("text:The computer is unavailable."));
     }
 
     #[test]
