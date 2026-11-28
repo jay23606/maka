@@ -243,7 +243,13 @@ impl Handler for Agent {
                 handler_rpc(&mut args, |owner, input, context| async move {
                     encode(
                         owner
-                            .read_root_resource(decode(input)?, context.scope())
+                            .read_root_resource(
+                                decode(input)?,
+                                context.scope(),
+                                context.caller().and_then(
+                                    maka_host_runtime::application::Caller::authenticated_root,
+                                ),
+                            )
                             .await?,
                     )
                     .map(HandlerValue::Json)
@@ -258,7 +264,7 @@ impl Handler for Agent {
                             operation,
                             context.scope(),
                             context.caller().and_then(
-                                maka_host_runtime::application::Caller::authenticated_peer,
+                                maka_host_runtime::application::Caller::authenticated_root,
                             ),
                         )
                         .await?

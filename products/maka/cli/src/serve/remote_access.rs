@@ -260,7 +260,7 @@ async fn sync_directory(
                     .into_iter()
                     .map(|peer| PeerId::new(peer.into()))
                     .collect::<Result<Vec<_>, _>>()?;
-                let authorized = directory
+                let devices = directory
                     .authorized_devices
                     .into_iter()
                     .map(|device| PeerId::new(device.peer_id.into()))
@@ -270,17 +270,9 @@ async fn sync_directory(
                         .iter()
                         .any(|peer| peer.as_str() == host.peer_id.as_str())
                 });
-                let peers = router.replace_hosts(host.root_id(), directory.hosts)?;
-                let authorized = authorized
-                    .into_iter()
-                    .chain(peers)
-                    .collect::<std::collections::BTreeSet<_>>();
-                host.sync_peer_access(
-                    PeerAccessSync::Snapshot,
-                    authorized.into_iter().collect(),
-                    revoked,
-                )
-                .await?;
+                let hosts = router.replace_hosts(host.root_id(), directory.hosts)?;
+                host.sync_peer_access(PeerAccessSync::Snapshot, devices, hosts, revoked)
+                    .await?;
                 directory.directory_revision
             } else {
                 update.directory_revision

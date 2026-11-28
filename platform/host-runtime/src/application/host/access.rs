@@ -23,12 +23,13 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use maka_agent_facts::access::ManagedPrincipalKind;
 use maka_config::access::{
     AccessCreateMode, AccessCredential, CredentialState, HostPeerAccess, NewHostPeerPairingInvite,
+    PeerGrant,
 };
 use maka_remote_pairing::{PairingTicketPayload, RelayEndpoint, SignedPairingTicket};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, atomic::Ordering},
 };
 use tokio::sync::broadcast;
@@ -50,7 +51,7 @@ impl Authority {
 pub(super) enum Principal {
     Local,
     Credential(String),
-    AuthenticatedPeer(PeerId),
+    AuthenticatedPeer { id: PeerId, grant: PeerGrant },
 }
 /// Intended only for the importing client; never logged or formatted as Debug.
 #[derive(Serialize, Deserialize)]
@@ -98,10 +99,14 @@ impl Host {
         match authority {
             Authority::Local => Ok(Principal::Local),
             Authority::AuthenticatedPeer { peer_id } => {
-                if !self.peer_has_current_grant(peer_id).await? {
-                    return Err("transport peer does not grant this application source".into());
-                }
-                Ok(Principal::AuthenticatedPeer(peer_id.clone()))
+                let grant = self
+                    .peer_grant(peer_id)
+                    .await?
+                    .ok_or("transport peer does not grant this application source")?;
+                Ok(Principal::AuthenticatedPeer {
+                    id: peer_id.clone(),
+                    grant,
+                })
             }
             Authority::Remote { hash } => {
                 let credential = self.credential(hash).await?;
@@ -140,7 +145,7 @@ impl Host {
             let sessions = self.sessions.lock().unwrap();
             let mut peers = BTreeSet::new();
             for session in sessions.values() {
-                if let Principal::AuthenticatedPeer(id) = &session.principal {
+                if let Principal::AuthenticatedPeer { id, .. } = &session.principal {
                     session.revoke();
                     peers.insert(id.clone());
                 }
@@ -173,15 +178,17 @@ impl Host {
     /// Check whether a transport's pairing window can end without closing it.
     pub async fn has_peer_access(&self, peer_id: &PeerId) -> Result<bool> {
         let _gate = self.access_gate.lock().await;
-        self.peer_has_current_grant(peer_id).await
+        Ok(self.peer_grant(peer_id).await?.is_some())
     }
 
-    pub(super) async fn peer_has_current_grant(&self, peer_id: &PeerId) -> Result<bool> {
-        let grant = self.access_grant.lock().unwrap().clone();
-        self.access
-            .has_host_peer_access(peer_id.clone(), grant)
+    pub(super) async fn peer_grant(&self, peer_id: &PeerId) -> Result<Option<PeerGrant>> {
+        let publication = self.peer_access_scope();
+        let grant = self
+            .access
+            .host_peer_grant(peer_id.clone(), publication)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        Ok(grant.filter(|grant| *grant == PeerGrant::Device || self.root_ingress_grant.is_some()))
     }
 
     /// Subscribe before accepting authenticated transports. Close the named
@@ -217,10 +224,18 @@ impl Host {
     pub async fn sync_peer_access(
         self: &Arc<Self>,
         mode: super::PeerAccessSync,
-        authorized: Vec<PeerId>,
+        devices: Vec<PeerId>,
+        hosts: BTreeMap<PeerId, String>,
         revoked: Vec<PeerId>,
     ) -> Result<()> {
-        if mode == super::PeerAccessSync::Delta && authorized.is_empty() && revoked.is_empty() {
+        if !hosts.is_empty() && self.root_ingress_grant.is_none() {
+            return Err("Root ingress grant is required to enroll Host peers".into());
+        }
+        if mode == super::PeerAccessSync::Delta
+            && devices.is_empty()
+            && hosts.is_empty()
+            && revoked.is_empty()
+        {
             return Ok(());
         }
         let host = self.clone();
@@ -232,7 +247,7 @@ impl Host {
             let grant = host.peer_access_scope();
             let removed = host
                 .access
-                .sync_host_peer_access(grant, mode, authorized, revoked)
+                .sync_host_peer_access(grant, mode, devices, hosts, revoked)
                 .await
                 .map_err(|error| error.to_string())?;
             for peer in removed {
@@ -248,7 +263,7 @@ impl Host {
     /// Call under access_gate, after removing the durable grant.
     fn fence_revoked_peer(&self, peer: &PeerId) {
         self.revoke_sessions(
-            |principal| matches!(principal, Principal::AuthenticatedPeer(id) if id == peer),
+            |principal| matches!(principal, Principal::AuthenticatedPeer { id, .. } if id == peer),
         );
         let _ = self.revoked_peers.send(peer.clone());
     }
@@ -454,7 +469,7 @@ impl Host {
             .list_host_peer_access()
             .await
             .map_err(|error| error.to_string())?;
-        peers.retain(|peer| peer.grant == grant);
+        peers.retain(|peer| PeerGrant::for_publication(&peer.grant, &grant).is_some());
         Ok(peers)
     }
 
@@ -473,7 +488,10 @@ impl Host {
         if self.stop.is_cancelled() {
             return Err("Host is closing".into());
         }
-        let grant = self.access_grant.lock().unwrap().clone();
+        if matches!(self.peer_grant(peer_id).await?, Some(PeerGrant::Root(_))) {
+            return Err("Directory Host peers cannot redeem device pairing invites".into());
+        }
+        let grant = self.peer_access_scope();
         if !self
             .access
             .redeem_host_peer_pairing_invite(hash, peer_id.clone(), grant, device_label)

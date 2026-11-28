@@ -17,8 +17,9 @@
  * under the License.
  */
 
+use maka_agent_api::contract::cross_root::{DELIVER, ENDPOINT, READ};
 use maka_host_runtime::application::{
-    RootCallError, RootRouter,
+    RootCallError, RootIngressGrant, RootRouter,
     host::{Client, PeerId},
     transport::wire::Reply,
 };
@@ -44,7 +45,7 @@ impl DirectoryRouter {
         &self,
         local_root: &str,
         hosts: Vec<HostEntry>,
-    ) -> Result<Vec<PeerId>, String> {
+    ) -> Result<BTreeMap<PeerId, String>, String> {
         let routes = hosts
             .into_iter()
             .filter(|host| host.root_id.as_str() != local_root)
@@ -55,7 +56,10 @@ impl DirectoryRouter {
                 ))
             })
             .collect::<Result<BTreeMap<_, _>, String>>()?;
-        let peers = routes.values().cloned().collect();
+        let peers = routes
+            .iter()
+            .map(|(root, peer)| (peer.clone(), root.clone()))
+            .collect();
         *self.hosts.write().unwrap() = routes;
         Ok(peers)
     }
@@ -66,12 +70,11 @@ impl DirectoryRouter {
 }
 
 impl RootRouter for DirectoryRouter {
-    fn root_for_peer(&self, peer: &PeerId) -> Option<String> {
-        self.hosts
-            .read()
-            .unwrap()
-            .iter()
-            .find_map(|(root, assigned)| (assigned == peer).then(|| root.clone()))
+    fn ingress_grant(&self) -> Option<RootIngressGrant> {
+        Some(RootIngressGrant {
+            endpoint: ENDPOINT,
+            methods: &[DELIVER, READ],
+        })
     }
 
     fn call<'a>(

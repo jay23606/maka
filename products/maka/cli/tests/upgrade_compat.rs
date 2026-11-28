@@ -1686,7 +1686,8 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
         settings.sync_host_peer_access(
             COMPAT_PEER_GRANT.into(),
             PeerAccessSync::Delta,
-            vec![PeerId::new(directory_peer_id.clone()).unwrap(), PeerId::new(host_peer_id.clone()).unwrap()],
+            vec![PeerId::new(host_peer_id.clone()).unwrap()],
+            [(PeerId::new(directory_peer_id.clone()).unwrap(), "compat-peer-root".into())].into(),
             Vec::new(),
         ).await.unwrap();
         save_compat_relay(
@@ -2646,13 +2647,13 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert!(!settings.remote_access_config().await.unwrap().relays[0].has_auth_token);
 
         if let Some(peer_id) = &manifest.directory_peer_id {
-            // The first heartbeat from the reopened Host applied an empty device snapshot.
-            assert!(!settings.has_host_peer_access(PeerId::new(peer_id.clone()).unwrap(), COMPAT_PEER_GRANT.into()).await.unwrap());
+            // The first heartbeat from the reopened Host applied an empty peer snapshot.
+            assert!(settings.host_peer_grant(PeerId::new(peer_id.clone()).unwrap(), COMPAT_PEER_GRANT.into()).await.unwrap().is_none());
         }
         if let Some(peer_id) = &manifest.locally_revoked_peer_id {
             let peer = PeerId::new(peer_id.clone()).unwrap();
             settings
-                .sync_host_peer_access(COMPAT_PEER_GRANT.into(), PeerAccessSync::Snapshot, vec![peer.clone()], Vec::new())
+                .sync_host_peer_access(COMPAT_PEER_GRANT.into(), PeerAccessSync::Snapshot, vec![peer.clone()], Default::default(), Vec::new())
                 .await
                 .unwrap();
             assert!(!settings.has_host_peer_access(peer, COMPAT_PEER_GRANT.into()).await.unwrap());

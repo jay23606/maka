@@ -48,14 +48,11 @@ use tokio_util::sync::CancellationToken;
 pub struct Peer {
     source: DeploymentRef,
     consumers: BTreeSet<InstanceId>,
-    authenticated_peer: Option<super::super::host::PeerId>,
+    authenticated_root: Option<String>,
 }
 impl Peer {
-    pub(in crate::application) fn with_authenticated_peer(
-        mut self,
-        id: super::super::host::PeerId,
-    ) -> Self {
-        self.authenticated_peer = Some(id);
+    pub(in crate::application) fn with_authenticated_root(mut self, root: String) -> Self {
+        self.authenticated_root = Some(root);
         self
     }
 
@@ -67,7 +64,7 @@ impl Peer {
         Ok(Self {
             source,
             consumers,
-            authenticated_peer: None,
+            authenticated_root: None,
         })
     }
 }
@@ -350,7 +347,7 @@ impl Policy for PeerPolicy {
                 evidence.source.consumer.clone(),
                 evidence.source.mount,
             )
-            .with_authenticated_peer(evidence.approval.peer.authenticated_peer.clone()),
+            .with_authenticated_root(evidence.approval.peer.authenticated_root.clone()),
         )
     }
     fn admit(&self, invocation: Invocation<'_>) -> Result<()> {

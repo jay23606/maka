@@ -22,7 +22,7 @@ use super::*;
 /// An explicit Root route captured by a trusted embedding. The implementation
 /// owns connection selection and authentication and must verify the target Root.
 pub trait RootRouter: Send + Sync {
-    fn root_for_peer(&self, _peer: &super::host::PeerId) -> Option<String> {
+    fn ingress_grant(&self) -> Option<RootIngressGrant> {
         None
     }
 
@@ -36,6 +36,12 @@ pub trait RootRouter: Send + Sync {
         input: Value,
         mutation: Option<uuid::Uuid>,
     ) -> BoxFuture<'a, std::result::Result<Value, RootCallError>>;
+}
+
+/// Methods published to directory Host peers by the trusted embedding.
+pub struct RootIngressGrant {
+    pub endpoint: &'static str,
+    pub methods: &'static [&'static str],
 }
 
 #[derive(Debug, thiserror::Error)]

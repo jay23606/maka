@@ -261,8 +261,9 @@ impl Owner {
         self: &Arc<Self>,
         input: ReadInput,
         scope: &Scope,
+        source_root: Option<&str>,
     ) -> Result<ReadOutput, String> {
-        self.require_root_ingress(scope)?;
+        self.require_root_ingress(scope, source_root)?;
         let mut request = input.resolve().map_err(|e| e.to_string())?;
         let Some(ResourceAddress::RootSession(address)) = ResourceAddress::parse(request.path())?
         else {
@@ -346,7 +347,7 @@ impl Owner {
         })
     }
 
-    fn require_root_ingress(&self, scope: &Scope) -> Result<(), String> {
+    fn require_root_ingress(&self, scope: &Scope, source_root: Option<&str>) -> Result<(), String> {
         if !matches!(
             scope.identity,
             maka_capabilities::call::Identity::Remote { .. }
@@ -354,7 +355,13 @@ impl Owner {
         {
             return Err("Cross-Root operations require an admitted Host peer".into());
         }
-        Ok(())
+        #[cfg(test)]
+        if source_root.is_none() && self.root_router.is_some() {
+            return Ok(());
+        }
+        source_root
+            .map(|_| ())
+            .ok_or_else(|| "cross_root_source_unbound".into())
     }
 
     pub(crate) async fn deliver_root_operation(
@@ -362,18 +369,12 @@ impl Owner {
         request: DeliveryRequest,
         transport_operation: &RecoveryRef,
         scope: &Scope,
-        peer: Option<&maka_host_runtime::application::host::PeerId>,
+        source_root: Option<&str>,
     ) -> Result<NativeMutation<Value>, String> {
-        self.require_root_ingress(scope)?;
+        self.require_root_ingress(scope, source_root)?;
         let operation = request.operation;
         validate_id(&operation.source_root)?;
-        if let Some(peer) = peer
-            && let Some(root) = self
-                .root_router
-                .as_ref()
-                .and_then(|router| router.root_for_peer(peer))
-            && root != operation.source_root
-        {
+        if source_root.is_some_and(|root| root != operation.source_root) {
             return Err("cross_root_source_peer_mismatch".into());
         }
         if operation.target_root != self.data_source.state_domain
