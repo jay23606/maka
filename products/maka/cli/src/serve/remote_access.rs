@@ -238,13 +238,11 @@ async fn sync_directory(
             scope = current_scope;
             request.since_revision = None;
         }
-        if stop.is_cancelled() {
-            break;
-        }
-        let update = client.heartbeat(&membership.host_token, &request).await;
-        if stop.is_cancelled() {
-            break;
-        }
+        let update = tokio::select! {
+            biased;
+            () = stop.cancelled() => break,
+            update = client.heartbeat(&membership.host_token, &request) => update,
+        };
         let result = async {
             let update = update?;
             let authorized = update
@@ -309,14 +307,20 @@ async fn sync_directory(
             () = tokio::time::sleep(delay) => {}
         }
     }
-    if let Some(running) = transport
-        && let Err(error) = running.stop().await
-    {
-        log::warn!("Maka Server peer transport cleanup failed: {error}");
-    }
-    if let Err(error) = client.host_offline(&membership.host_token).await {
-        log::debug!("could not report Host offline to Maka Server: {error}");
-    }
+    tokio::join!(
+        async {
+            if let Some(running) = transport
+                && let Err(error) = running.stop().await
+            {
+                log::warn!("Maka Server peer transport cleanup failed: {error}");
+            }
+        },
+        async {
+            if let Err(error) = client.host_offline(&membership.host_token).await {
+                log::debug!("could not report Host offline to Maka Server: {error}");
+            }
+        },
+    );
 }
 
 fn start_joined(

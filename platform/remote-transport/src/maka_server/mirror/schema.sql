@@ -17,6 +17,12 @@
  * under the License.
  */
 
+CREATE TABLE mirror_list_revision (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    revision TEXT NOT NULL
+) STRICT;
+INSERT INTO mirror_list_revision VALUES (1, lower(hex(randomblob(16))));
+
 CREATE TABLE mirror_roots (
     root_id TEXT PRIMARY KEY,
     synced_cursor TEXT NOT NULL,
@@ -99,4 +105,4 @@ END;
 CREATE TRIGGER mirror_body_delete AFTER DELETE ON mirror_messages BEGIN
     DELETE FROM mirror_messages_fts WHERE rowid=old.id;
 END;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;

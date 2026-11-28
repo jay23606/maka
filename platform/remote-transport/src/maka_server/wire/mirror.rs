@@ -196,6 +196,7 @@ pub struct MirrorProjects {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MirrorSessionCursor {
+    pub revision: Uuid,
     pub updated_at_ms: u64,
     pub root_id: RootId,
     pub session_id: String,

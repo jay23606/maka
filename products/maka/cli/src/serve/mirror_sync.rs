@@ -17,21 +17,17 @@
  * under the License.
  */
 
+mod history;
 mod project;
 
+use history::{HistoryState, HistoryUpdate};
+
 use crate::{application::ProductHost, server::Membership};
-use maka_agent_api::{contract::HistoryPage, session::StoredSessionConfiguration};
-use maka_agent_facts::{
-    durable::RunOwner,
-    interaction::InteractionRequest,
-    room::{RoomAuthor, RoomPosition},
-};
-use maka_agent_ports::session::history::{HistoryField, Position as HistoryPosition};
+use maka_agent_api::session::StoredSessionConfiguration;
+use maka_agent_facts::{durable::RunOwner, interaction::InteractionRequest};
 use maka_agent_state::{
     interactions::InteractionsStore,
-    room::RoomStore,
     session_catalog::{Filter, Position, Record, SessionCatalog, SideQuestions},
-    session_history::SessionHistory,
 };
 use maka_event_log::{
     projects::ProjectRecord,
@@ -44,13 +40,11 @@ use maka_host_runtime::{
     storage::instance_prefix,
 };
 use maka_remote_transport::maka_server::{
-    MakaServerClient, MirrorActivity, MirrorApproval, MirrorApprovals, MirrorDelta, MirrorHistory,
-    MirrorMessage, MirrorMessagePart, MirrorProject, MirrorPush, MirrorPushed, MirrorSession,
-    MirrorSessionKind,
+    MakaServerClient, MirrorActivity, MirrorApproval, MirrorApprovals, MirrorDelta, MirrorProject,
+    MirrorPush, MirrorPushed, MirrorSession, MirrorSessionKind,
 };
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -64,8 +58,6 @@ use uuid::Uuid;
 const SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const PROJECT_REFRESH: Duration = Duration::from_secs(30);
 const ENDPOINT: &str = maka_agent_api::EXPORT;
-const BODY_PART_BYTES: usize = 64 * 1024;
-const PUSH_PARTS: usize = 8;
 
 #[derive(Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -269,6 +261,8 @@ struct CatalogSession {
     session: MirrorSession,
     revision: u64,
     tail: Option<String>,
+    late_evidence: bool,
+    late_sequence: Option<u64>,
 }
 
 impl CatalogSession {
@@ -309,6 +303,8 @@ impl CatalogSession {
             },
             revision: metadata.revision,
             tail: record.last_message.map(|message| message.tail_message_id),
+            late_evidence: record.status.late_evidence,
+            late_sequence: record.status.latest.map(|run| run.late_sequence),
         })
     }
 }
@@ -317,18 +313,6 @@ struct KnownSession {
     item: CatalogSession,
     approvals_revision: Option<u64>,
     history: Option<HistoryState>,
-}
-
-struct HistoryState {
-    fence: HistoryFence,
-    pages: Vec<[u8; 32]>,
-    count: u64,
-}
-
-#[derive(PartialEq)]
-struct HistoryFence {
-    through: u64,
-    room_revision: Option<u64>,
 }
 
 struct Publisher<'a> {
@@ -515,8 +499,8 @@ impl Publisher<'_> {
     ) -> Result<(), HostError> {
         let id = item.session.session_id.clone();
         // Retain the old read fences if a local read or push fails.
-        let old = self.sessions.get_mut(&id).and_then(Option::take);
-        match self.update_session(source, &mut item, old.as_ref()).await {
+        let mut old = self.sessions.get_mut(&id).and_then(Option::take);
+        match self.update_session(source, &mut item, old.as_mut()).await {
             Ok(Some((history, approvals_revision))) => {
                 let history = history.or_else(|| old.and_then(|known| known.history));
                 self.sessions.insert(
@@ -545,13 +529,15 @@ impl Publisher<'_> {
         &mut self,
         source: &Source<'_>,
         item: &mut CatalogSession,
-        old: Option<&KnownSession>,
+        old: Option<&mut KnownSession>,
     ) -> Result<Option<(Option<HistoryState>, Option<u64>)>, HostError> {
         let id = &item.session.session_id;
-        let previous_approvals = old.and_then(|known| known.approvals_revision);
+        let previous_approvals = old.as_deref().and_then(|known| known.approvals_revision);
         let (approvals_revision, approvals) = if old.is_none()
             || item.session.activity == MirrorActivity::Waiting
-            || old.is_some_and(|known| known.item.session.pending_approvals_count != 0)
+            || old
+                .as_deref()
+                .is_some_and(|known| known.item.session.pending_approvals_count != 0)
         {
             approvals(source, id, previous_approvals).await?
         } else {
@@ -559,16 +545,22 @@ impl Publisher<'_> {
         };
         item.session.pending_approvals_count = match &approvals {
             Some(snapshot) => snapshot.entries.len().try_into()?,
-            None => old.map_or(0, |known| known.item.session.pending_approvals_count),
+            None => old
+                .as_deref()
+                .map_or(0, |known| known.item.session.pending_approvals_count),
         };
-        let needs_metadata = old.is_none_or(|known| known.item.session != item.session);
-        let needs_history = old.is_none_or(|known| {
+        let needs_metadata = old
+            .as_deref()
+            .is_none_or(|known| known.item.session != item.session);
+        let needs_history = old.as_deref().is_none_or(|known| {
             known.history.is_none()
                 || item.session.kind == MirrorSessionKind::Room
                 || item.session.activity == MirrorActivity::Working
                 || known.item.session.activity == MirrorActivity::Working
                 || item.revision != known.item.revision
                 || item.tail != known.item.tail
+                || item.late_evidence
+                || item.late_sequence != known.item.late_sequence
                 || item.session.updated_at_ms != known.item.session.updated_at_ms
         });
         if !needs_metadata && !needs_history && approvals.is_none() {
@@ -590,7 +582,7 @@ impl Publisher<'_> {
             .await?;
         }
         let history = if needs_history {
-            let previous = old.and_then(|known| known.history.as_ref());
+            let previous = old.and_then(|known| known.history.as_mut());
             match self.history(source, &item.session, previous).await? {
                 HistoryUpdate::Published(state) => Some(state),
                 HistoryUpdate::Unchanged => None,
@@ -626,218 +618,6 @@ impl Publisher<'_> {
         }
         Ok(())
     }
-
-    async fn history(
-        &mut self,
-        source: &Source<'_>,
-        session: &MirrorSession,
-        old: Option<&HistoryState>,
-    ) -> Result<HistoryUpdate, HostError> {
-        let id = &session.session_id;
-        let rooms = RoomStore::new(source.data.clone(), source.owner.clone());
-        let fence = match session.kind {
-            MirrorSessionKind::Agent => {
-                let through =
-                    SessionHistory::new(source.data.clone(), source.owner.clone(), id.clone())
-                        .capture()
-                        .await?
-                        .through_sequence;
-                HistoryFence {
-                    through,
-                    room_revision: None,
-                }
-            }
-            MirrorSessionKind::Room => {
-                let (through, room_revision) = rooms.watch_watermark(id).await?;
-                HistoryFence {
-                    through,
-                    room_revision: Some(room_revision),
-                }
-            }
-        };
-        if old.is_some_and(|history| history.fence == fence) {
-            return Ok(HistoryUpdate::Unchanged);
-        }
-        let through = fence.through;
-        let mut state = HistoryState {
-            fence,
-            pages: Vec::new(),
-            count: 0,
-        };
-        match session.kind {
-            MirrorSessionKind::Room => {
-                let mut pos = RoomPosition::Start;
-                loop {
-                    let page = rooms.page(id.clone(), Some(through), pos, 8).await?;
-                    let rows = page
-                        .items
-                        .into_iter()
-                        .filter(|message| message.deleted_at.is_none())
-                        .map(|message| {
-                            let role = match message.author {
-                                RoomAuthor::Human => "user",
-                                RoomAuthor::Session { .. } => "assistant",
-                            };
-                            let body = message.content.display_text.unwrap_or(message.content.text);
-                            Ok(MirrorMessagePart {
-                                message: MirrorMessage {
-                                    message_id: message.id,
-                                    sequence: message.sequence,
-                                    role: role.to_owned(),
-                                    body_text: body,
-                                    created_at_ms: Some(message.at),
-                                },
-                                offset: 0,
-                            })
-                        });
-                    if !self.history_page(source, id, &mut state, rows, old).await? {
-                        return Ok(HistoryUpdate::Excluded);
-                    }
-                    let Some(after) = page.after else { break };
-                    pos = RoomPosition::After { message_id: after };
-                }
-            }
-            MirrorSessionKind::Agent => {
-                let mut client = Client::connect(source.socket, Some(source.epoch)).await?;
-                let history = async {
-                    let mut pos = HistoryPosition::Start;
-                    loop {
-                        let page: HistoryPage = query(
-                            &client,
-                            "history",
-                            json!({
-                                "sessionId": id, "through": through, "position": pos,
-                                "view": "text", "includeThinking": false,
-                            }),
-                        )
-                        .await?;
-                        let HistoryPage::Ready { chunks, after, .. } = page else {
-                            return Err("unexpected Agent history page".into());
-                        };
-                        let rows = chunks
-                            .into_iter()
-                            .filter(|chunk| chunk.field == HistoryField::Body)
-                            .map(|chunk| {
-                                let message_id = match chunk.message_id {
-                                    Some(id) => id,
-                                    None => serde_json::to_string(&chunk.position)?,
-                                };
-                                Ok(MirrorMessagePart {
-                                    message: MirrorMessage {
-                                        message_id,
-                                        sequence: 0,
-                                        role: role(chunk.role).to_owned(),
-                                        body_text: chunk.text,
-                                        created_at_ms: chunk.timestamp,
-                                    },
-                                    offset: chunk.offset,
-                                })
-                            });
-                        if !self.history_page(source, id, &mut state, rows, old).await? {
-                            return Ok(false);
-                        }
-                        let Some(cursor) = after else { break };
-                        pos = HistoryPosition::After { cursor };
-                    }
-                    Ok::<_, HostError>(true)
-                }
-                .await;
-                let closed = client.close().await;
-                if !history? {
-                    closed?;
-                    return Ok(HistoryUpdate::Excluded);
-                }
-                closed?;
-            }
-        }
-        if old.is_none_or(|old| old.count > state.count) {
-            if !source.permits(id).await? {
-                return Ok(HistoryUpdate::Excluded);
-            }
-            self.send(MirrorDelta {
-                history: Some(MirrorHistory {
-                    session_id: id.clone(),
-                    messages: Vec::new(),
-                    truncate_after: Some(state.count),
-                }),
-                ..Default::default()
-            })
-            .await?;
-        }
-        Ok(HistoryUpdate::Published(state))
-    }
-
-    async fn history_page(
-        &mut self,
-        source: &Source<'_>,
-        id: &str,
-        state: &mut HistoryState,
-        rows: impl Iterator<Item = Result<MirrorMessagePart, serde_json::Error>>,
-        old: Option<&HistoryState>,
-    ) -> Result<bool, HostError> {
-        let mut messages = Vec::new();
-        for part in rows {
-            let mut part = part?;
-            if part.message.body_text.len() <= BODY_PART_BYTES {
-                messages.push(part);
-                continue;
-            }
-            let body = std::mem::take(&mut part.message.body_text);
-            let mut offset = 0;
-            while offset < body.len() {
-                let end = body.floor_char_boundary((offset + BODY_PART_BYTES).min(body.len()));
-                messages.push(MirrorMessagePart {
-                    message: MirrorMessage {
-                        message_id: part.message.message_id.clone(),
-                        sequence: 0,
-                        role: part.message.role.clone(),
-                        body_text: body[offset..end].to_owned(),
-                        created_at_ms: part.message.created_at_ms,
-                    },
-                    offset: part.offset + offset as u64,
-                });
-                offset = end;
-            }
-        }
-        if messages.is_empty() {
-            return Ok(true);
-        }
-        let mut messages = messages.into_iter();
-        loop {
-            let mut batch: Vec<_> = messages.by_ref().take(PUSH_PARTS).collect();
-            if batch.is_empty() {
-                return Ok(true);
-            }
-            for part in &mut batch {
-                state.count += 1;
-                part.message.sequence = state.count;
-            }
-            let digest = Sha256::digest(serde_json::to_vec(&batch)?).into();
-            let unchanged =
-                old.and_then(|history| history.pages.get(state.pages.len())) == Some(&digest);
-            if !unchanged {
-                if !source.permits(id).await? {
-                    return Ok(false);
-                }
-                self.send(MirrorDelta {
-                    history: Some(MirrorHistory {
-                        session_id: id.to_owned(),
-                        messages: batch,
-                        truncate_after: None,
-                    }),
-                    ..Default::default()
-                })
-                .await?;
-            }
-            state.pages.push(digest);
-        }
-    }
-}
-
-enum HistoryUpdate {
-    Unchanged,
-    Published(HistoryState),
-    Excluded,
 }
 
 async fn approvals(
@@ -896,21 +676,6 @@ async fn approvals(
             entries,
         }),
     ))
-}
-
-fn role(role: maka_agent_ports::session::history::Role) -> &'static str {
-    use maka_agent_ports::session::history::Role::*;
-    match role {
-        System => "system",
-        Context => "context",
-        Tool => "tool",
-        Compaction => "compaction",
-        Failure => "failure",
-        User => "user",
-        Assistant => "assistant",
-        ToolCall => "tool_call",
-        ToolResult => "tool_result",
-    }
 }
 
 async fn query<T: DeserializeOwned>(

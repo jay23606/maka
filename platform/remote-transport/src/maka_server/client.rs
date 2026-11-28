@@ -213,7 +213,8 @@ impl MakaServerClient {
         validate_bearer(token)?;
         Self::send(
             self.request(Method::POST, "/api/v1/hosts/offline")
-                .bearer_auth(token),
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(1)),
         )
         .await?;
         Ok(())

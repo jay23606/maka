@@ -94,7 +94,7 @@ impl Store {
 }
 
 fn open_database(path: &Path) -> Result<Connection> {
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
     let open = || -> rusqlite::Result<Option<Connection>> {
         let db = Connection::open(path)?;
         let version = db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
@@ -123,7 +123,8 @@ fn open_database(path: &Path) -> Result<Connection> {
         }
         Err(error) => return Err(error.into()),
     };
-    db.pragma_update(None, "journal_mode", "WAL")?;
+    // A committed purge must also remove the journal pages that held the old text.
+    db.pragma_update(None, "journal_mode", "DELETE")?;
     db.pragma_update(None, "foreign_keys", true)?;
     db.pragma_update(None, "secure_delete", true)?;
     if db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? != VERSION {
@@ -212,7 +213,9 @@ pub(in crate::maka_server) fn apply_push(
             if previous_cursor != current {
                 return Ok(MirrorPushed::CursorMismatch { cursor: current });
             }
-            db.execute("DELETE FROM mirror_roots WHERE root_id=?1", [root])?;
+            if db.execute("DELETE FROM mirror_roots WHERE root_id=?1", [root])? != 0 {
+                advance_list_revision(db)?;
+            }
             db.execute(
                 "INSERT INTO mirror_roots VALUES (?1, ?2, ?3, 0)",
                 params![root, Uuid::new_v4().to_string(), now],
@@ -239,43 +242,63 @@ pub(in crate::maka_server) fn apply_push(
     Ok(MirrorPushed::Applied { cursor })
 }
 
+fn advance_list_revision(db: &Connection) -> rusqlite::Result<()> {
+    db.execute(
+        "UPDATE mirror_list_revision SET revision=lower(hex(randomblob(16))) WHERE singleton=1",
+        [],
+    )?;
+    Ok(())
+}
+
 fn apply_delta(db: &Connection, root: &str, delta: MirrorDelta) -> DbResult<()> {
+    let mut list_changed = false;
     for session in delta.removed_session_ids {
-        db.prepare_cached("DELETE FROM mirror_sessions WHERE root_id=?1 AND session_id=?2")?
-            .execute(params![root, session])?;
+        list_changed |= db
+            .prepare_cached("DELETE FROM mirror_sessions WHERE root_id=?1 AND session_id=?2")?
+            .execute(params![root, session])?
+            != 0;
     }
     for project in delta.removed_project_ids {
-        db.prepare_cached(
-            "UPDATE mirror_sessions SET project_id=NULL WHERE root_id=?1 AND project_id=?2",
-        )?
-        .execute(params![root, project])?;
-        db.prepare_cached("DELETE FROM mirror_projects WHERE root_id=?1 AND project_id=?2")?
-            .execute(params![root, project])?;
+        list_changed |= db
+            .prepare_cached(
+                "UPDATE mirror_sessions SET project_id=NULL WHERE root_id=?1 AND project_id=?2",
+            )?
+            .execute(params![root, project])?
+            != 0;
+        list_changed |= db
+            .prepare_cached("DELETE FROM mirror_projects WHERE root_id=?1 AND project_id=?2")?
+            .execute(params![root, project])?
+            != 0;
     }
     for project in delta.projects {
-        db.prepare_cached(
-            "INSERT INTO mirror_projects VALUES (?1,?2,?3,?4,?5,?6)
+        list_changed |=
+            db.prepare_cached(
+                "INSERT INTO mirror_projects VALUES (?1,?2,?3,?4,?5,?6)
              ON CONFLICT(root_id,project_id) DO UPDATE SET name=excluded.name,path=excluded.path,
-                 repo_identity=excluded.repo_identity,updated_at_ms=excluded.updated_at_ms",
-        )?
-        .execute(params![
-            root,
-            project.project_id,
-            project.name,
-            project.path,
-            project.repo_identity,
-            project.updated_at_ms
-        ])?;
+                 repo_identity=excluded.repo_identity,updated_at_ms=excluded.updated_at_ms
+             WHERE repo_identity IS NOT excluded.repo_identity OR name!=excluded.name
+                OR path IS NOT excluded.path OR updated_at_ms!=excluded.updated_at_ms",
+            )?
+            .execute(params![
+                root,
+                project.project_id,
+                project.name,
+                project.path,
+                project.repo_identity,
+                project.updated_at_ms
+            ])? != 0;
     }
     for session in delta.sessions {
-        db.prepare_cached(
+        list_changed |= db.prepare_cached(
             "INSERT INTO mirror_sessions (root_id,session_id,project_id,title,kind,activity,archived,pending_approvals_count,updated_at_ms)
              VALUES (?1,?2,?3,?4,?5,?6,?7,0,?8)
              ON CONFLICT(root_id,session_id) DO UPDATE SET project_id=excluded.project_id,title=excluded.title,
                  kind=excluded.kind,activity=excluded.activity,archived=excluded.archived,
-                 updated_at_ms=excluded.updated_at_ms",
+                 updated_at_ms=excluded.updated_at_ms
+             WHERE project_id IS NOT excluded.project_id OR title!=excluded.title OR kind!=excluded.kind
+                OR activity!=excluded.activity OR archived!=excluded.archived OR updated_at_ms!=excluded.updated_at_ms",
         )?.execute(params![root, session.session_id, session.project_id, session.title,
-            session.kind as u8, session.activity as u8, session.archived, session.updated_at_ms])?;
+            session.kind as u8, session.activity as u8, session.archived, session.updated_at_ms])? != 0;
     }
     if let Some(history) = delta.history {
         require_session(db, root, &history.session_id)?;
@@ -313,11 +336,15 @@ fn apply_delta(db: &Connection, root: &str, delta: MirrorDelta) -> DbResult<()> 
                     approval.created_at_ms
                 ])?;
         }
-        db.execute(
+        list_changed |= db.execute(
             "UPDATE mirror_sessions SET pending_approvals_count=(SELECT COUNT(*) FROM mirror_approvals
-             WHERE root_id=?1 AND session_id=?2) WHERE root_id=?1 AND session_id=?2",
+             WHERE root_id=?1 AND session_id=?2) WHERE root_id=?1 AND session_id=?2
+             AND pending_approvals_count!=(SELECT COUNT(*) FROM mirror_approvals WHERE root_id=?1 AND session_id=?2)",
             params![root, approvals.session_id],
-        )?;
+        )? != 0;
+    }
+    if list_changed {
+        advance_list_revision(db)?;
     }
     Ok(())
 }
@@ -442,6 +469,21 @@ pub(in crate::maka_server) fn list_sessions(
     filter: MirrorSessionFilter,
     hosts: Vec<MirrorHost>,
 ) -> DbResult<MirrorSessions> {
+    let revision: String = db.query_row(
+        "SELECT revision FROM mirror_list_revision WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let revision = Uuid::parse_str(&revision).map_err(|error| Error::Internal(error.into()))?;
+    if filter
+        .cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.revision != revision)
+    {
+        return Err(Error::Conflict(
+            "mirror session cursor expired; restart pagination",
+        ));
+    }
     let coverage = coverage(db, hosts)?;
     let limit = limit(filter.limit);
     let mut sql = String::from(
@@ -494,6 +536,7 @@ pub(in crate::maka_server) fn list_sessions(
     let next_cursor = if sessions.len() > limit as usize {
         sessions.pop();
         sessions.last().map(|entry| MirrorSessionCursor {
+            revision,
             root_id: entry.root_id.clone(),
             session_id: entry.session.session_id.clone(),
             updated_at_ms: entry.session.updated_at_ms,

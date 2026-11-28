@@ -21,19 +21,37 @@ use super::{
     Host, MakaServer, MakaServerClient, Sandbox, TlsTrust, invite_request, local_options, output,
 };
 use futures_util::FutureExt as _;
+use http_body_util::{BodyExt as _, Full};
+use hyper::{
+    Request, Response,
+    body::{Bytes, Incoming},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
 use maka_host_runtime::application::{host::Client, transport::Reply};
 use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, OperationResult, Receipt};
 use maka_remote_transport::maka_server::{
-    InviteRole, MirrorActivity, MirrorApproval, MirrorApprovals, MirrorDelta, MirrorPush,
-    MirrorPushed, MirrorSession, MirrorSessionFilter, MirrorSessionKind, RootId,
+    InviteRole, MirrorActivity, MirrorApproval, MirrorApprovals, MirrorDelta, MirrorHistory,
+    MirrorPush, MirrorPushed, MirrorSession, MirrorSessionFilter, MirrorSessionKind, RootId,
 };
 use serde_json::{Value, json};
-use std::{future::Future, panic::AssertUnwindSafe, path::Path, time::Duration};
+use std::{
+    convert::Infallible, future::Future, panic::AssertUnwindSafe, path::Path, sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, mpsc},
+    task::JoinSet,
+};
 
 const ADMIN: &str = "mirror-integration-admin";
 const MAC_TEXT: &str = "orchardquill from the Mac";
 const LINUX_TEXT: &str = "orchardquill from Linux";
 const REPO: &str = "example.org/team/shared";
+const DELETED: &str = "vanishingturn deleted plaintext punctuation #9382";
+const EXCLUDED: &str = "vanishingturn opted out plaintext punctuation #7281";
 
 #[tokio::test]
 async fn mirror_approval_snapshots_follow_the_host_cursor() {
@@ -131,6 +149,61 @@ async fn mirror_approval_snapshots_follow_the_host_cursor() {
 }
 
 #[tokio::test]
+async fn mirror_joined_host_quits_while_server_stalls_heartbeat_and_offline_notice() {
+    let sandbox = Sandbox::new().await.unwrap();
+    let bin = crate::maka_executable();
+    let mut options = local_options(&sandbox.directory.path().join("server"));
+    options.admin_token = Some(ADMIN.into());
+    let (server, ready) = MakaServer::bind(options).await.unwrap();
+    let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+    join(&bin, &sandbox, &client, "Stalled Host", true).await;
+    server.shutdown().await.unwrap();
+
+    let listener = TcpListener::bind(ready.api_http_addr.unwrap())
+        .await
+        .unwrap();
+    let heartbeat = Arc::new(Notify::new());
+    let offline = Arc::new(Notify::new());
+    let _http = test_http(listener, {
+        let heartbeat = heartbeat.clone();
+        let offline = offline.clone();
+        move |request| {
+            let heartbeat = heartbeat.clone();
+            let offline = offline.clone();
+            async move {
+                match request.uri().path() {
+                    "/api/v1/hosts/heartbeat" => heartbeat.notify_one(),
+                    "/api/v1/hosts/offline" => offline.notify_one(),
+                    _ => {}
+                }
+                std::future::pending().await
+            }
+        }
+    });
+    let mut host = spawn_isolated(&bin, &sandbox).await;
+    let outcome = AssertUnwindSafe(async {
+        let (mut local, address) = host.ready().await.unwrap();
+        assert!(address.starts_with(sandbox.directory.path()));
+        tokio::time::timeout(Duration::from_secs(5), heartbeat.notified())
+            .await
+            .expect("Host sent an in-flight heartbeat");
+        tokio::time::timeout(Duration::from_secs(3), host.quit(&mut local))
+            .await
+            .expect("stalled Server delayed local Host shutdown")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), offline.notified())
+            .await
+            .expect("Host attempted its offline notice");
+    })
+    .catch_unwind()
+    .await;
+    host.cleanup().await.unwrap();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
 async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_live_hosts() {
     let a = Sandbox::new().await.unwrap();
     let b = Sandbox::new().await.unwrap();
@@ -140,8 +213,10 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
     options.admin_token = Some(ADMIN.into());
     let (server, ready) = MakaServer::bind(options).await.unwrap();
     let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+    let (_proxy, proxy_addr, mut history_pushes) = observe_history_pushes(&client).await;
+    let mac_api = MakaServerClient::new(&proxy_addr, TlsTrust::System).unwrap();
     let (mac, linux) = tokio::join!(
-        join(&bin, &a, &client, "Mac", false),
+        join(&bin, &a, &mac_api, "Mac", false),
         join(&bin, &b, &client, "Linux", false),
     );
     let ((), ()) = tokio::join!(
@@ -151,13 +226,15 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
         ),
         checkout(&b.workspace, "git@example.org:team/shared.git"),
     );
-    let mut first = Host::spawn_with(&bin, &a.root, &a.home, &a.workspace).unwrap();
-    let mut second = Host::spawn_with(&bin, &b.root, &b.home, &b.workspace).unwrap();
+    let mut first = spawn_isolated(&bin, &a).await;
+    let mut second = spawn_isolated(&bin, &b).await;
     let outcome =
         AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(150), async {
             let (first_ready, second_ready) = tokio::join!(first.ready(), second.ready());
-            let (mut mac_client, _) = first_ready.unwrap();
-            let (mut linux_client, _) = second_ready.unwrap();
+            let (mut mac_client, mac_socket) = first_ready.unwrap();
+            let (mut linux_client, linux_socket) = second_ready.unwrap();
+            assert!(mac_socket.starts_with(a.directory.path()));
+            assert!(linux_socket.starts_with(b.directory.path()));
             let (mac_project, linux_project) = tokio::join!(
                 project(&mac_client, &a.workspace),
                 project(&linux_client, &b.workspace),
@@ -209,7 +286,7 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                 "Delete me",
                 false,
                 &[],
-                "vanishingturn",
+                DELETED,
             )
             .await;
             let later_private = room(
@@ -219,7 +296,7 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                 "Hide me later",
                 false,
                 &[],
-                "vanishingturn",
+                EXCLUDED,
             )
             .await;
 
@@ -243,6 +320,9 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                 .then_some(())
             })
             .await;
+
+            assert!(mirror_file_contains(&server_path, DELETED).await);
+            assert!(mirror_file_contains(&server_path, EXCLUDED).await);
 
             let invite = client
                 .invite(ADMIN, &invite_request(InviteRole::Device))
@@ -290,7 +370,9 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                 .mirror_sessions(
                     &device_token,
                     &MirrorSessionFilter {
-                        cursor: page.next_cursor,
+                        cursor: page.next_cursor.clone(),
+                        repo_identity: filter.repo_identity.clone(),
+                        root_id: filter.root_id.clone(),
                         ..filter
                     },
                 )
@@ -301,6 +383,18 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                 page.sessions[0].session.session_id,
                 second_page.sessions[0].session.session_id
             );
+            let reordered = &second_page.sessions[0].session.session_id;
+            post(&linux_client, reordered, "Moved up in the mirror timeline").await;
+            eventually(|| async {
+                let page = client.mirror_sessions(&device_token, &filter).await.unwrap();
+                (page.sessions[0].session.session_id == *reordered).then_some(())
+            }).await;
+            let stale = client.mirror_sessions(&device_token, &MirrorSessionFilter {
+                cursor: page.next_cursor,
+                ..filter
+            }).await.unwrap_err();
+            assert!(stale.to_string().contains("409") && stale.to_string().contains("cursor expired"), "{stale}");
+
             for id in [&private, &opted_out] {
                 assert!(
                     client
@@ -350,6 +444,8 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                 hits.is_empty().then_some(())
             })
             .await;
+            assert!(!mirror_file_contains(&server_path, DELETED).await);
+            assert!(!mirror_file_contains(&server_path, EXCLUDED).await);
             for id in [&removed, &later_private] {
                 assert!(
                     client
@@ -389,7 +485,8 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
             }).await;
 
             let long = format!("{} endofhistory", "exact full body ".repeat(5000));
-            post(&mac_client, &mac_room, &long).await;
+            while history_pushes.try_recv().is_ok() {}
+            let appended = post(&mac_client, &mac_room, &long).await;
             eventually(|| async {
                 let transcript = client
                     .mirror_transcript(&device_token, &mac, &mac_room)
@@ -398,6 +495,13 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                 (transcript.messages.len() == 2 && transcript.messages[1].body_text == long).then_some(())
             })
             .await;
+
+            let parts: Vec<_> = std::iter::from_fn(|| history_pushes.try_recv().ok())
+                .filter(|page| page.session_id == mac_room)
+                .flat_map(|page| page.messages)
+                .collect();
+            assert_eq!(parts.len(), 2, "the append must only publish the new message's two parts");
+            assert!(parts.iter().all(|part| part.message.message_id == appended));
 
             first.quit(&mut mac_client).await.unwrap();
             let projects = client.mirror_projects(&device_token).await.unwrap();
@@ -497,6 +601,7 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                     .is_empty()
             );
 
+            assert!(mirror_file_contains(&server_path, LINUX_TEXT).await);
             second.quit(&mut linux_client).await.unwrap();
             assert_eq!(join(&bin, &b, &client, "Linux", true).await, linux);
             let sessions = client
@@ -504,6 +609,7 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
                 .await
                 .unwrap();
             assert!(sessions.sessions.is_empty());
+            assert!(!mirror_file_contains(&server_path, LINUX_TEXT).await);
             assert!(
                 sessions
                     .coverage
@@ -529,6 +635,111 @@ async fn mirror_keeps_offline_transcripts_purges_private_rows_and_rebuilds_from_
         Ok(result) => result.expect("mirror integration timed out"),
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+async fn spawn_isolated(bin: &Path, sandbox: &Sandbox) -> Host {
+    let temp = sandbox.directory.path().join("t");
+    tokio::fs::create_dir(&temp).await.unwrap();
+    let mut command = super::command_for(bin, &sandbox.home, &sandbox.workspace);
+    command
+        .env("TMPDIR", temp)
+        .args(["host", "serve", "--root"])
+        .arg(&sandbox.root);
+    Host::spawn_service(command).unwrap()
+}
+
+async fn mirror_file_contains(path: &Path, text: &str) -> bool {
+    let mut matched = false;
+    for name in [
+        "mirror.sqlite",
+        "mirror.sqlite-wal",
+        "mirror.sqlite-shm",
+        "mirror.sqlite-journal",
+    ] {
+        let bytes = match tokio::fs::read(path.join(name)).await {
+            Ok(bytes) => bytes,
+            Err(error)
+                if name != "mirror.sqlite" && error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                continue;
+            }
+            Err(error) => panic!("read {name}: {error}"),
+        };
+        matched |= bytes
+            .windows(text.len())
+            .any(|window| window == text.as_bytes());
+    }
+    matched
+}
+
+async fn observe_history_pushes(
+    client: &MakaServerClient,
+) -> (JoinSet<()>, String, mpsc::UnboundedReceiver<MirrorHistory>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = client.server_url().trim_end_matches('/').to_owned();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let (send, receive) = mpsc::unbounded_channel();
+    let proxy = test_http(listener, move |request| {
+        let upstream = upstream.clone();
+        let http = http.clone();
+        let send = send.clone();
+        async move {
+            let (mut parts, body) = request.into_parts();
+            let bytes = body.collect().await.unwrap().to_bytes();
+            if parts.method == hyper::Method::POST
+                && parts.uri.path() == "/api/v1/mirror/push"
+                && let MirrorPush::Update { delta, .. } = serde_json::from_slice(&bytes).unwrap()
+                && let Some(history) = delta.history
+            {
+                send.send(history).unwrap();
+            }
+            parts.headers.remove(hyper::header::HOST);
+            let response = http
+                .request(parts.method, format!("{upstream}{}", parts.uri))
+                .headers(parts.headers)
+                .body(bytes)
+                .send()
+                .await
+                .unwrap();
+            Response::builder()
+                .status(response.status())
+                .body(Full::new(response.bytes().await.unwrap()))
+                .unwrap()
+        }
+    });
+    (proxy, address, receive)
+}
+
+fn test_http<F>(
+    listener: TcpListener,
+    handle: impl Fn(Request<Incoming>) -> F + Clone + Send + Sync + 'static,
+) -> JoinSet<()>
+where
+    F: Future<Output = Response<Full<Bytes>>> + Send + 'static,
+{
+    let mut server = JoinSet::new();
+    server.spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                Some(result) = connections.join_next() => result.unwrap(),
+                stream = listener.accept() => {
+                    let (stream, _) = stream.unwrap();
+                    let handle = handle.clone();
+                    connections.spawn(async move {
+                        let service = service_fn(move |request| {
+                            let response = handle(request);
+                            async move { Ok::<_, Infallible>(response.await) }
+                        });
+                        // Heartbeats are deliberately disconnected during the shutdown test.
+                        let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
+                    });
+                }
+            }
+        }
+    });
+    server
 }
 
 async fn eventually<T, F: Future<Output = Option<T>>>(mut check: impl FnMut() -> F) -> T {
@@ -586,6 +797,7 @@ async fn checkout(path: &Path, remote: &str) {
             .current_dir(path)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args(args)
             .output()
             .await

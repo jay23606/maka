@@ -163,8 +163,7 @@ pub(super) async fn reopen(
 }
 
 pub(super) async fn verify_live(
-    server: MakaServer,
-    client: MakaServerClient,
+    client: &MakaServerClient,
     fixture: &Fixture,
     manifest: &super::CapsuleManifest,
 ) {
@@ -239,5 +238,41 @@ pub(super) async fn verify_live(
     })
     .await
     .expect("reopened Host did not mirror historical Room and Agent text");
-    server.shutdown().await.unwrap();
+}
+
+pub(super) async fn verify_continuation(
+    client: &MakaServerClient,
+    fixture: &Fixture,
+    manifest: &super::CapsuleManifest,
+    post_nonce: &str,
+) {
+    let root = RootId::try_from(fixture.root_id.clone()).unwrap();
+    let pre = format!("Pre-upgrade turn complete {}.", manifest.nonce);
+    let post = format!("Post-upgrade continuation complete {post_nonce}.");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let transcript = client
+                .mirror_transcript(ADMIN, &root, &manifest.primary_session_id)
+                .await
+                .unwrap();
+            if let Some(index) = transcript
+                .messages
+                .iter()
+                .position(|message| message.body_text == post)
+            {
+                let retained = transcript.messages[..index]
+                    .iter()
+                    .filter(|message| message.body_text == pre)
+                    .count();
+                assert_eq!(
+                    retained, 1,
+                    "mirror must preserve the prior Agent prefix exactly once"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("Host did not mirror its appended Agent turn");
 }

@@ -1931,8 +1931,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         .unwrap_or_else(|e| panic!("spawn Host {}: {e}", bin.display()));
     let outcome = AssertUnwindSafe(async {
         let (mut client, _) = host.ready().await.expect("Host ready");
-        if let Some((server, directory, fixture)) = maka_server {
-            maka_server_compat::verify_live(server, directory, fixture, &manifest).await;
+        if let Some((_, directory, fixture)) = &maka_server {
+            maka_server_compat::verify_live(directory, fixture, &manifest).await;
         }
 
 
@@ -2265,6 +2265,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             followup["messageId"].as_str().unwrap(),
         )
         .await;
+        if let Some((server, mirror, fixture)) = maka_server {
+            maka_server_compat::verify_continuation(&mirror, fixture, &manifest, &post_nonce).await;
+            server.shutdown().await.unwrap();
+        }
         let loaded = call(
             &client,
             "agent",
