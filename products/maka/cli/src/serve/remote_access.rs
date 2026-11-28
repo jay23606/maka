@@ -169,6 +169,7 @@ pub(super) async fn supervise_joined(
     updates: mpsc::Receiver<ApplyRemoteAccess>,
     stop: CancellationToken,
     membership: crate::server::Membership,
+    router: Arc<super::root_routes::DirectoryRouter>,
 ) {
     let host = &product.host;
     let setup = membership
@@ -181,7 +182,7 @@ pub(super) async fn supervise_joined(
         Ok(client) => {
             host.remote_access_reset(true, true);
             tokio::join!(
-                sync_directory(host, &client, membership.clone(), ingress, &stop),
+                sync_directory(host, &client, membership.clone(), ingress, &stop, router),
                 super::mirror_sync::run(product, socket, &client, &membership, &stop),
                 reject_managed_updates(updates, &stop),
             );
@@ -217,6 +218,7 @@ async fn sync_directory(
     mut membership: crate::server::Membership,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
+    router: Arc<super::root_routes::DirectoryRouter>,
 ) {
     use maka_host_runtime::application::host::{PeerAccessSync, PeerId};
     use maka_remote_transport::maka_server::{DirectoryUpdateKind, HeartbeatRequest};
@@ -245,21 +247,44 @@ async fn sync_directory(
         };
         let result = async {
             let update = update?;
-            let authorized = update
-                .authorized_devices
-                .into_iter()
-                .map(|device| PeerId::new(device.peer_id.into()))
-                .collect::<Result<_, _>>()?;
-            let revoked = update
-                .revoked_peers
-                .into_iter()
-                .map(|peer| PeerId::new(peer.into()))
-                .collect::<Result<_, _>>()?;
-            let mode = match update.update_kind {
-                DirectoryUpdateKind::Snapshot => PeerAccessSync::Snapshot,
-                DirectoryUpdateKind::Delta => PeerAccessSync::Delta,
+            let revision = if request.since_revision != Some(update.directory_revision)
+                || matches!(update.update_kind, DirectoryUpdateKind::Snapshot)
+            {
+                let mut directory = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return Err("directory sync stopped".into()),
+                    result = client.directory(&membership.host_token) => result?,
+                };
+                let revoked = directory
+                    .revoked_peers
+                    .into_iter()
+                    .map(|peer| PeerId::new(peer.into()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let authorized = directory
+                    .authorized_devices
+                    .into_iter()
+                    .map(|device| PeerId::new(device.peer_id.into()))
+                    .collect::<Result<Vec<_>, _>>()?;
+                directory.hosts.retain(|host| {
+                    !revoked
+                        .iter()
+                        .any(|peer| peer.as_str() == host.peer_id.as_str())
+                });
+                let peers = router.replace_hosts(host.root_id(), directory.hosts)?;
+                let authorized = authorized
+                    .into_iter()
+                    .chain(peers)
+                    .collect::<std::collections::BTreeSet<_>>();
+                host.sync_peer_access(
+                    PeerAccessSync::Snapshot,
+                    authorized.into_iter().collect(),
+                    revoked,
+                )
+                .await?;
+                directory.directory_revision
+            } else {
+                update.directory_revision
             };
-            host.sync_peer_access(mode, authorized, revoked).await?;
 
             let changed = membership
                 .refresh_relays(
@@ -285,9 +310,10 @@ async fn sync_directory(
                     membership.relays()?,
                     ingress.clone(),
                     stop,
+                    router.clone(),
                 ));
             }
-            Ok::<_, HostError>(update.directory_revision)
+            Ok::<_, HostError>(revision)
         }
         .await;
         match result {
@@ -328,6 +354,7 @@ fn start_joined(
     relays: Vec<Relay>,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     stop: &CancellationToken,
+    router: Arc<super::root_routes::DirectoryRouter>,
 ) -> Running {
     let cancel = stop.child_token();
     let task = tokio::spawn({
@@ -341,10 +368,13 @@ fn start_joined(
             };
             let result = match transport {
                 Ok(transport) => {
-                    transport
+                    router.set_dialer(Some(transport.dialer()));
+                    let result = transport
                         .require_existing_grant()
                         .serve(ingress, cancel, |_, _| {})
-                        .await
+                        .await;
+                    router.set_dialer(None);
+                    result
                 }
                 Err(error) => Err(error),
             };

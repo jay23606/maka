@@ -173,6 +173,8 @@ struct CapsuleManifest {
     side_session_id: Option<String>,
     room_id: String,
     room_pre_message: String,
+    #[serde(default)]
+    room_pre_remote_op: Option<String>,
     preset_id: String,
     memory_id: String,
     memory_body: String,
@@ -1536,11 +1538,18 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             &client,
             "agent",
             "send",
-            json!({"sessionId": room_id, "message": room_pre_message}),
+            json!({
+                "sessionId": room_id,
+                "message": room_pre_message,
+                "mentions": ["maka://root/compat-offline-root/session/compat-worker"]
+            }),
             Attachments::new(),
         )
         .await;
         assert_eq!(room_post["kind"], "posted", "{room_post}");
+        let remote_delivery = &room_post["deliveries"][0];
+        assert_eq!(remote_delivery["kind"], "remote_pending", "{room_post}");
+        let room_pre_remote_op = remote_delivery["opId"].as_str().unwrap().to_owned();
 
         // 5. Subagent Preset.
         let preset = call(
@@ -1711,6 +1720,7 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             side_session_id: Some(side_session_id),
             room_id,
             room_pre_message,
+            room_pre_remote_op: Some(room_pre_remote_op),
             preset_id,
             memory_id,
             memory_body,
@@ -2469,7 +2479,18 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 && room_hist_str.contains(&format!("compat-room-post-{post_nonce}")),
             "upgraded Room history missing pre or post message: {room_hist}"
         );
-        let publication = room_hist["page"]["items"].as_array().unwrap().iter()
+        let room_items = room_hist["page"]["items"].as_array().unwrap();
+        if let Some(op_id) = &manifest.room_pre_remote_op {
+            let pre = room_items.iter()
+                .find(|post| post["content"]["text"] == manifest.room_pre_message).unwrap();
+            assert_eq!(pre["deliveries"][0], json!({
+                "kind": "remote_pending",
+                "rootId": "compat-offline-root",
+                "sessionId": "compat-worker",
+                "opId": op_id,
+            }));
+        }
+        let publication = room_items.iter()
             .find(|post| post["id"] == room_post["messageId"]).unwrap();
         assert_eq!(publication["publishedEvidence"][0]["digest"], evidence_digest);
         assert_eq!(publication["publishedEvidence"][0]["bytes"], ATTACHMENT_BYTES.len());

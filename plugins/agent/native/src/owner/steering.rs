@@ -173,6 +173,7 @@ impl Owner {
             .as_ref()
             .map(|_| CompletionRegistration::Registered);
         let statement = PreparedAgentSend {
+            independent_append: false,
             order: None,
             queue: durable_queue::PreparedEnqueue {
                 session: session.into(),
@@ -186,14 +187,10 @@ impl Owner {
                 .transpose()?,
         };
         Ok(PreparedSend::Ready {
-            value: SendResult::Queued {
+            value: super::send::QueuedSend {
                 completion,
                 session_id: session.into(),
                 message_id: request.message_id,
-                revision: queue
-                    .revision
-                    .checked_add(1)
-                    .ok_or("agent_queue_revision_exhausted")?,
             },
             statement: Box::new(statement),
         })

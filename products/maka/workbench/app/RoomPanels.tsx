@@ -475,9 +475,14 @@ function RoomSearchPopoverBody(props: {
                 <Text style={{ ...captionTextStyle, fontWeight: '600', color: C.secondary }}>
                   {(() => {
                     const author = match().message.author;
-                    return author.kind === 'human'
-                      ? tr('You')
-                      : props.name(author.execution.sessionId);
+                    switch (author.kind) {
+                      case 'human':
+                        return tr('You');
+                      case 'session':
+                        return props.name(author.execution.sessionId);
+                      case 'remote':
+                        return `${author.rootId}/${author.sessionId}`;
+                    }
                   })()}
                 </Text>
                 <Text

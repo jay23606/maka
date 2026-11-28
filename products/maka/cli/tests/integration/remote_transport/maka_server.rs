@@ -237,7 +237,7 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         let relay = Relay::new(
             &directory.hosts[0].relay_urls[0],
             None,
-            directory.relay_auth_token,
+            directory.relay_auth_token.clone(),
         )
         .unwrap();
         let peers = PeerEndpoint::bind(&identity, &[relay], true).await.unwrap();
@@ -254,6 +254,33 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         let peer_b = route_to("Beta");
         let (connection_a, connection_b) =
             tokio::join!(connect(&peers, peer_a), connect(&peers, peer_b));
+
+        // The source is a real product Host, so it must use its enrolled identity
+        // and directory grant to reach the other Host without a pairing invite.
+        use maka_host_runtime::application::transport::Reply;
+        use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, OperationResult, Receipt};
+        let root_b = local_b.source().state_domain.clone();
+        let mut create = local_a.call(
+            "agent", "sessionCreate".into(),
+            json!({"title":"Created through the enrolled Host", "kind":"room", "targetRoot":root_b,
+                   "workspace":{"kind":"directory","path":b.workspace}}),
+            Default::default(),
+        ).await.unwrap();
+        create.start().await.unwrap();
+        assert!(matches!(create.receive().await.unwrap(), Reply::Prepared { .. }));
+        let Reply::Mutation { reply, cleanup } = create.confirm(json!({"fixture":"enrolled-root"})).await.unwrap() else {
+            panic!("the source Host did not return the directed creation receipt")
+        };
+        cleanup.unwrap();
+        let Receipt::Recorded {
+            outcome: OperationOutcome::Returned { result: OperationResult::Success { value } },
+            cleanup: OperationCleanup::Confirmed,
+        } = reply.receipt else {
+            panic!("directory-based SessionCreate rejected: {:?}", reply.receipt)
+        };
+        assert_eq!(value["kind"], "created", "{value}");
+        assert_eq!(value["session"]["dataSource"]["stateDomain"], root_b);
+        create.close().await.unwrap();
 
         let peer_id = identity.public_key().to_string();
         let local_peer = PeerId::new(peer_id.clone()).unwrap();
@@ -295,6 +322,43 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
         still_connected.close().await.unwrap();
 
         first.quit(&mut local_a).await.unwrap();
+        let identity_file = a.root.join(maka_remote_pairing::HOST_IDENTITY_FILE);
+        let alpha_identity = tokio::task::spawn_blocking(move || DeviceIdentity::load_or_create(&identity_file))
+            .await.unwrap().unwrap();
+        let relay = Relay::new(&directory.hosts[0].relay_urls[0], None, directory.relay_auth_token).unwrap();
+        let alpha_dialer = PeerEndpoint::bind(&alpha_identity, &[relay], true).await.unwrap();
+        let alpha_connection = connect(&alpha_dialer, peer_b).await;
+        let mut authenticated_alpha = alpha_connection.connect_client().await.unwrap();
+        use maka_agent_api::contract::cross_root::{Action, DeliveryRequest, Operation};
+        let operation = Operation {
+            op_id: uuid::Uuid::new_v4(), source_root: "different-root".into(), target_root: root_b,
+            hop_count: 0,
+            action: Action::Create { input: serde_json::from_value(json!({
+                "title":"Invalid source claim", "kind":"room",
+                "workspace":{"kind":"directory","path":b.workspace},
+            })).unwrap() },
+        };
+        let request_digest = maka_agent_facts::artifact::content_digest(&serde_json::to_vec(&operation).unwrap());
+        let mut forged = authenticated_alpha.call(
+            "agent", "deliverRootOperation".into(),
+            serde_json::to_value(DeliveryRequest { operation, request_digest }).unwrap(),
+            Default::default(),
+        ).await.unwrap();
+        forged.start().await.unwrap();
+        assert!(matches!(forged.receive().await.unwrap(), Reply::Prepared { .. }));
+        let Reply::Mutation { reply, cleanup } = forged.confirm(json!({"fixture":"enrolled-root"})).await.unwrap() else {
+            panic!("expected a settled rejection of the claimed source Root")
+        };
+        cleanup.unwrap();
+        assert!(matches!(reply.receipt, Receipt::Recorded {
+            outcome: OperationOutcome::Returned { result: OperationResult::Failure { ref diagnostic } },
+            cleanup: OperationCleanup::Confirmed,
+        } if diagnostic.contains("cross_root_source_peer_mismatch")), "{:?}", reply.receipt);
+        forged.close().await.unwrap();
+        authenticated_alpha.close().await.unwrap();
+        alpha_connection.close();
+        alpha_dialer.close().await;
+
         let mut candidate = command().into_std();
         candidate
             .args(["host", "candidate", "--root"])

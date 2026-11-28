@@ -7636,6 +7636,7 @@ async fn stop_cancels_an_unconsumed_completion_notice() {
                 &crate::owner::external_recovery::recovery_request_id(source.run_id),
                 |_| "Continue the interrupted turn.".into(),
                 maka_agent_facts::message::MessageOrigin::Session {
+                    hop_count: None,
                     execution: source.clone(),
                 },
             )

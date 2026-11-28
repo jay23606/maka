@@ -677,7 +677,7 @@ impl Owner {
                     None => true,
                     Some(cid) => matches!(
                         &entry.origin,
-                        Some(MessageOrigin::Session { execution }) if execution.session_id == cid
+                        Some(MessageOrigin::Session { execution, .. }) if execution.session_id == cid
                     ),
                 };
                 queued_messages.push(QueuedMessageOverview {

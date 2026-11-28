@@ -311,10 +311,14 @@ impl Owner {
 
     pub(super) async fn caller_room_hop(
         &self,
-        caller_session: &str,
+        caller: &ExecutionIdentity,
         room_id: Option<&str>,
-    ) -> Option<u8> {
-        let view = self.latest_session_run(caller_session).await.ok()??;
+    ) -> Result<Option<u8>, String> {
+        let view = self
+            .session_run(&caller.session_id, caller.run_id)
+            .await?
+            .filter(|view| view.spec.turn_id == caller.turn_id)
+            .ok_or("agent_calling_run_unavailable")?;
         let mut latest_hop = None;
         let record_source =
             |source: &RootSourceMessage, latest: &mut Option<u8>| match &source.message.origin {
@@ -330,7 +334,13 @@ impl Owner {
                 {
                     *latest = Some(hop_count.unwrap_or(0));
                 }
-                Some(MessageOrigin::CrossRoot { hop_count, .. }) => *latest = Some(*hop_count),
+                Some(
+                    MessageOrigin::CrossRoot { hop_count, .. }
+                    | MessageOrigin::Session {
+                        hop_count: Some(hop_count),
+                        ..
+                    },
+                ) => *latest = Some(*hop_count),
                 _ => {}
             };
         if let Ok(raw) = self
@@ -381,7 +391,7 @@ impl Owner {
                 }
             }
         }
-        latest_hop
+        Ok(latest_hop)
     }
 
     async fn resolve_room_attachments(
@@ -612,8 +622,8 @@ impl Owner {
             match caller_agent {
                 None => Some(0),
                 Some(execution) => Some(
-                    self.caller_room_hop(&execution.session_id, Some(&input.session_id))
-                        .await
+                    self.caller_room_hop(execution, Some(&input.session_id))
+                        .await?
                         .map_or(1, |prev| prev.saturating_add(1)),
                 ),
             }
@@ -832,7 +842,7 @@ impl Owner {
             match admission {
                 Ok((
                     PreparedSend::Ready {
-                        value: SendResult::Queued { message_id, .. },
+                        value: super::send::QueuedSend { message_id, .. },
                         mut statement,
                     },
                     copies,

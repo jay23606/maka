@@ -18222,6 +18222,12 @@ export const contracts: {
                       execution: {
                         $ref: '#/$defs/ExecutionIdentity',
                       },
+                      hopCount: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
@@ -20488,6 +20494,12 @@ export const contracts: {
                       },
                       execution: {
                         $ref: '#/$defs/ExecutionIdentity',
+                      },
+                      hopCount: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
                       },
                     },
                     additionalProperties: false,
@@ -28373,6 +28385,12 @@ export const contracts: {
                       execution: {
                         $ref: '#/$defs/ExecutionIdentity',
                       },
+                      hopCount: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
@@ -29660,6 +29678,12 @@ export const contracts: {
                       },
                       execution: {
                         $ref: '#/$defs/ExecutionIdentity',
+                      },
+                      hopCount: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
                       },
                     },
                     additionalProperties: false,
@@ -36946,6 +36970,12 @@ export const contracts: {
                       },
                       execution: {
                         $ref: '#/$defs/ExecutionIdentity',
+                      },
+                      hopCount: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
                       },
                     },
                     additionalProperties: false,
@@ -57119,6 +57149,12 @@ export const contracts: {
                       execution: {
                         $ref: '#/$defs/ExecutionIdentity',
                       },
+                      hopCount: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'execution'],
@@ -59726,6 +59762,12 @@ export const contracts: {
                       },
                       execution: {
                         $ref: '#/$defs/ExecutionIdentity',
+                      },
+                      hopCount: {
+                        type: ['integer', 'null'],
+                        format: 'uint8',
+                        minimum: 0,
+                        maximum: 255,
                       },
                     },
                     additionalProperties: false,

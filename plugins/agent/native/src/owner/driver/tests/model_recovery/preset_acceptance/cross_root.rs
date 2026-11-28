@@ -35,6 +35,8 @@ struct Routes {
     peers: StdMutex<BTreeMap<String, HostClient>>,
     lost_ack: StdMutex<Option<(Value, Value)>>,
     accepted: tokio::sync::Notify,
+    direct_send_ack: StdMutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    session_completion: tokio::sync::Notify,
 }
 
 impl Routes {
@@ -142,12 +144,22 @@ impl RootRouter for Routes {
         _mutation: Option<Uuid>,
     ) -> BoxFuture<'a, Result<Value, RootCallError>> {
         Box::pin(async move {
-            let wake = input
-                .pointer("/operation/action/kind")
-                .and_then(Value::as_str)
-                == Some("wake");
+            let action = input.pointer("/operation/action");
+            let kind = action.and_then(|action| action["kind"].as_str());
             let value = self.transmit(root, endpoint, method, input.clone()).await?;
-            if wake {
+            if kind == Some("send") {
+                let hold = self.direct_send_ack.lock().unwrap().take();
+                if let Some(hold) = hold {
+                    hold.await
+                        .map_err(|e| RootCallError::Unavailable(e.to_string()))?;
+                }
+            }
+            if kind == Some("complete")
+                && action.is_some_and(|action| action["destination"]["kind"] == "session")
+            {
+                self.session_completion.notify_one();
+            }
+            if kind == Some("wake") {
                 let mut ack = self.lost_ack.lock().unwrap();
                 if ack.is_none() {
                     *ack = Some((input, value));
@@ -220,11 +232,15 @@ async fn two_hosts_relay_room_work_replay_and_read_published_evidence() -> TestR
     a.root_router = Some(routes.clone());
     b.root_router = Some(routes.clone());
 
-    let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(90), async {
+    let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(120), async {
         let read = |config: &mut Value| {
             config["tools"] = json!([{
                 "name":"Read", "description":"Read a file or Session resource",
                 "target":{"kind":"import","name":"files"}, "method":"read", "result":"image",
+                "confirmation":"preapproved",
+            }, {
+                "name":"SessionSend", "description":"Send a message to an Agent or Room",
+                "target":{"kind":"export", "name":"agent"}, "method":"sessionSend", "result":"json",
                 "confirmation":"preapproved",
             }]);
         };
@@ -290,11 +306,35 @@ async fn two_hosts_relay_room_work_replay_and_read_published_evidence() -> TestR
             .ok_or("Room post has no persisted outbox request")?;
         assert_eq!(pending.0, posted["deliveries"][0]["opId"].as_str().unwrap());
         assert_eq!(pending.2.pointer("/operation/action/sourceMessageId"), Some(&posted["messageId"]));
-        let _ = routes.connect(&b).await?;
+        drop(owner_a);
+        routes.disconnect(&root_a).await?;
+        let stopped = a.finish().await;
+        assert!(stopped.is_empty(), "{stopped:?}");
+        a.client = None;
+        a.host = None;
+        a.store = None;
+        a.captured.lock().unwrap().take();
+        a.stop_serving = CancellationToken::new();
+
+        let wake_prepared = b.completion_gate.arm(DELIVER);
+        attach(&mut a, &boot_a).await?;
+        assert_eq!(routes.connect(&a).await?, root_a);
+        let client_a = a.client.as_ref().unwrap();
+        assert_eq!(routes.connect(&b).await?, root_b);
+        let release = wake_prepared.await?;
+        let concurrent = call(client_b, "agent", "send", json!({
+            "sessionId":worker, "message":"Advance the worker queue before the prepared wake commits.",
+            "delivery":"queue",
+        })).await?;
+        assert_eq!(concurrent["kind"], "queued");
+        let (_, concurrent_turn) = model_b.next().await?;
+        release.send(()).map_err(|()| "prepared wake no longer held")?;
         routes.accepted.notified().await;
+        concurrent_turn.reply_text("Independent task complete.");
         let (delivery, receipt) = routes.lost_ack.lock().unwrap().clone().unwrap();
         assert_eq!(delivery, pending.2);
         assert_eq!(receipt["kind"], "queued", "{receipt}");
+        assert!(receipt["revision"].as_u64().unwrap() > concurrent["revision"].as_u64().unwrap());
         for _ in 0..2 {
             assert_eq!(routes.transmit(&root_b, ENDPOINT, DELIVER, delivery.clone()).await?, receipt);
         }
@@ -317,7 +357,8 @@ async fn two_hosts_relay_room_work_replay_and_read_published_evidence() -> TestR
         quiescent_message(client_b, &worker, &receipt["messageId"]).await?;
         let worker_transcript = call(client_b, "agent", "sessionRead", json!({"sessionId":worker})).await?;
         let items = worker_transcript["transcript"]["items"].as_array().unwrap();
-        assert_eq!(items.iter().filter(|item| item["role"] == "user").count(), 1, "{worker_transcript}");
+        assert_eq!(items.iter().filter(|item| item["role"] == "user" &&
+            item["text"].as_str().is_some_and(|text| text.contains(ROOM_MARKER))).count(), 1, "{worker_transcript}");
         let result_path = items.iter().find_map(|item| item["resultPath"].as_str()).ok_or("tool result URI missing")?;
         let path = result_path.replacen("maka://session/", &format!("maka://root/{root_b}/session/"), 1);
         read_round(client_a, &mut model_a, &caller, path, TOOL_MARKER).await?;
@@ -333,6 +374,119 @@ async fn two_hosts_relay_room_work_replay_and_read_published_evidence() -> TestR
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        let rejected_post = call(client_a, "agent", "send", json!({
+            "sessionId":room, "message":"Address an unavailable remote worker",
+            "mentions":[format!("maka://root/{root_b}/session/unknown-worker")],
+        })).await?;
+        let rejected_post_id = &rejected_post["messageId"];
+        loop {
+            let history = room_history(client_a).await?;
+            let post = history["page"]["items"].as_array().unwrap().iter()
+                .find(|post| post["id"] == *rejected_post_id).unwrap();
+            if post["deliveryStates"].as_array().is_some_and(|states| states.iter().any(|state|
+                state["kind"] == "rejected" && state["sessionId"] == format!("maka://root/{root_b}/session/unknown-worker")
+            )) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let private = call(client_b, "agent", "create", json!({
+            "kind":"room", "title":"private room", "labels":[], "incognito":true,
+            "workspace":{"kind":"directory","path":paths[1].join("workspace")}
+        })).await?;
+        let private_id = private["session"]["id"].as_str().unwrap();
+        for suffix in ["", "/attachments/missing-attachment", "/tool-results/missing-event"] {
+            let denied = routes.transmit(&root_b, ENDPOINT, maka_agent_api::contract::cross_root::READ, json!({
+                "path":format!("maka://root/{root_b}/session/{private_id}{suffix}"),
+            })).await.unwrap_err();
+            assert!(denied.to_string().contains("Private Sessions cannot be read across Roots"), "{denied}");
+        }
+
+        use maka_agent_api::contract::cross_root::{Action, CompletionDestination, CompletionStatus, Operation};
+        let original_op_id = Uuid::new_v4();
+        let operation = Operation {
+            op_id: crate::owner::cross_root::related_id(original_op_id, &["complete", &root_a, &root_b]),
+            source_root: root_b.clone(),
+            target_root: root_a.clone(),
+            hop_count: 0,
+            action: Action::Complete {
+                original_op_id, destination: CompletionDestination::Session { session_id: caller.clone() },
+                worker_session_id: worker.clone(), message_id: receipt["messageId"].as_str().unwrap().to_owned(),
+                status: CompletionStatus::Completed,
+            },
+        };
+        let request_digest = content_digest(&serde_json::to_vec(&operation)?);
+        let denied = routes.transmit(&root_a, ENDPOINT, DELIVER, serde_json::to_value(DeliveryRequest {
+            operation, request_digest,
+        })?).await.unwrap_err();
+        assert!(denied.to_string().contains("cross_root_completion_without_original_delivery"), "{denied}");
+
+        let (release_ack, hold_ack) = tokio::sync::oneshot::channel();
+        *routes.direct_send_ack.lock().unwrap() = Some(hold_ack);
+        call(client_a, "agent", "send", json!({
+            "sessionId":caller, "message":"Ask the remote Agent for a result.",
+        })).await?;
+        model_a.next().await?.1.send_plan(tool_response("SessionSend", json!({
+            "sessionId":worker_uri, "message":"Work that finishes before the send ACK",
+            "delivery":"queue",
+        })));
+        let (prompt, reply) = model_b.next().await?;
+        assert!(prompt.to_string().contains("Work that finishes before the send ACK"), "{prompt}");
+        reply.reply_text("Done on the remote Host.");
+        tokio::time::timeout(Duration::from_secs(20), routes.session_completion.notified())
+            .await.map_err(|_| "Session completion did not commit before the direct send ACK")?;
+        release_ack.send(()).map_err(|()| "direct send ACK no longer held")?;
+        let (tool, reply) = model_a.next().await?;
+        assert!(tool.to_string().contains("registered"), "{tool}");
+        reply.reply_text("The remote request was queued.");
+        let (completion, reply) = model_a.next().await?;
+        assert!(completion.to_string().contains(&format!("Remote Agent {worker_uri} completed message")), "{completion}");
+        reply.reply_text("The remote result arrived.");
+
+        let local_worker = create(client_b, &paths[1], &selection_b, None).await?;
+        let local_worker = local_worker["id"].as_str().unwrap();
+        let input = serde_json::from_value(json!({
+            "sessionId":worker, "message":"Forward a request at the cross-Root hop limit.",
+            "onComplete":"none", "delivery":"queue",
+        }))?;
+        let operation = Operation {
+            op_id: Uuid::new_v4(), source_root: root_a.clone(), target_root: root_b.clone(),
+            hop_count: maka_agent_api::contract::cross_root::MAX_HOPS,
+            action: Action::Send { input, caller: None },
+        };
+        let request_digest = content_digest(&serde_json::to_vec(&operation)?);
+        let sent = routes.transmit(&root_b, ENDPOINT, DELIVER, serde_json::to_value(DeliveryRequest {
+            operation, request_digest,
+        })?).await?;
+        assert_eq!(sent["kind"], "queued");
+        model_b.next().await?.1.send_plan(tool_response("SessionSend", json!({
+            "sessionId":local_worker, "message":"Local relay carrying the cross-Root hop",
+            "onComplete":"none", "delivery":"queue",
+        })));
+        let mut hop_rejected = false;
+        for _ in 0..3 {
+            let (prompt, reply) = model_b.next().await?;
+            let messages = prompt["messages"].as_array().ok_or("model messages missing")?;
+            let last = messages.last().ok_or("model message missing")?;
+            if last["role"] == "user" {
+                assert!(last.to_string().contains("Local relay carrying the cross-Root hop"), "{prompt}");
+                reply.send_plan(tool_response("SessionSend", json!({
+                    "sessionId":format!("maka://root/{root_a}/session/{room}"),
+                    "message":"This message must never reach the Room.", "onComplete":"none",
+                })));
+            } else if last.to_string().contains("agent_room_hop_limit_reached") {
+                hop_rejected = true;
+                reply.reply_text("The remote hop limit is enforced.");
+            } else {
+                assert!(last.to_string().contains("queued"), "{prompt}");
+                reply.reply_text("Forwarded to the local worker.");
+            }
+        }
+        assert!(hop_rejected, "local SessionSend lost the inherited hop count");
+        let history = room_history(client_a).await?;
+        assert!(!history.to_string().contains("This message must never reach the Room."));
+
         routes.disconnect(&root_b).await?;
         let stopped = b.finish().await;
         assert!(stopped.is_empty(), "{stopped:?}");

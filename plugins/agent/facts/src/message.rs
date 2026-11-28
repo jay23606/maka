@@ -44,6 +44,8 @@ pub enum MessageOrigin {
     },
     Session {
         execution: crate::durable::ExecutionIdentity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hop_count: Option<u8>,
     },
     CrossRoot {
         root_id: String,
@@ -141,7 +143,7 @@ impl MessageOrigin {
                 header.push('\n');
                 header.push_str(&instruction);
             }
-            Self::Session { execution } => {
+            Self::Session { execution, .. } => {
                 header.push_str(&crate::i18n::session::origin_session_guidance(
                     language,
                     &execution.session_id,
@@ -180,7 +182,7 @@ impl MessageOrigin {
                 crate::interaction::entity_id(session_id)?;
                 crate::interaction::entity_id(message_id)
             }
-            Self::Session { execution } => {
+            Self::Session { execution, .. } => {
                 crate::interaction::entity_id(&execution.session_id)?;
                 crate::interaction::entity_id(&execution.turn_id)?;
                 Ok(())

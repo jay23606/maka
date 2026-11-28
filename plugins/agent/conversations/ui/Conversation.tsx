@@ -1536,7 +1536,18 @@ export function Conversation(props: ConversationProps) {
         const sent = bot.forTurn(openTurn).length > 0;
         // A Turn the Bot started because a worker finished carries that worker as the
         // origin of its opening message; the reply can then link to the worker's record.
-        const worker = sent ? reportedWorker(section.rowsById.values(), openTurn) : undefined;
+        const reportOrigins = function* () {
+          for (const row of section.rowsById.values()) {
+            const { origin } = row;
+            if (
+              origin?.kind === 'bot_worker' ||
+              origin?.kind === 'discovery_report' ||
+              origin?.kind === 'session_completion'
+            )
+              yield { turnId: row.turnId, origin };
+          }
+        };
+        const worker = sent ? reportedWorker(reportOrigins(), openTurn) : undefined;
         if (sent)
           result.push({
             kind: 'bot',

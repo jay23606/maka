@@ -31,6 +31,7 @@ pub struct Caller {
     source: DeploymentRef,
     consumer: InstanceId,
     mount: Uuid,
+    authenticated_peer: Option<super::host::PeerId>,
 }
 impl Caller {
     /// A trusted policy derives these facts from its private channel evidence.
@@ -47,7 +48,19 @@ impl Caller {
             source,
             consumer,
             mount,
+            authenticated_peer: None,
         }
+    }
+}
+impl Caller {
+    pub(super) fn with_authenticated_peer(mut self, peer: Option<super::host::PeerId>) -> Self {
+        self.authenticated_peer = peer;
+        self
+    }
+
+    /// Transport-authenticated peer identity for an admitted native request.
+    pub fn authenticated_peer(&self) -> Option<&super::host::PeerId> {
+        self.authenticated_peer.as_ref()
     }
 }
 impl PartialEq for Caller {

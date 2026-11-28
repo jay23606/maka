@@ -22,6 +22,10 @@ use super::*;
 /// An explicit Root route captured by a trusted embedding. The implementation
 /// owns connection selection and authentication and must verify the target Root.
 pub trait RootRouter: Send + Sync {
+    fn root_for_peer(&self, _peer: &super::host::PeerId) -> Option<String> {
+        None
+    }
+
     /// A mutation ID names this transport attempt. Its input can also contain
     /// a domain operation ID that remains stable across transport attempts.
     fn call<'a>(

@@ -4579,6 +4579,7 @@ export type MessageOrigin =
   | {
       kind: 'session';
       execution: ExecutionIdentity;
+      hopCount?: number | null;
     }
   | {
       kind: 'cross_root';

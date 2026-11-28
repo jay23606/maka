@@ -915,6 +915,10 @@ impl Host {
                     }
                     _ => unreachable!(),
                 };
+                let peer = match &principal {
+                    Principal::AuthenticatedPeer(id) => peer.with_authenticated_peer(id.clone()),
+                    _ => peer,
+                };
                 let id = Uuid::new_v4();
                 let session = Arc::new(Session {
                     revoked: AtomicBool::new(false),

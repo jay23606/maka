@@ -1601,6 +1601,15 @@ fn enrich_messages(
          WHERE q.session=?1 AND q.message=?2",
     )?;
 
+    let mut remote_receipt = c.prepare_cached(
+        "SELECT COALESCE(
+             json_extract(receipt_json, '$.error'),
+             CASE json_extract(receipt_json, '$.kind')
+               WHEN 'rejected' THEN json_extract(receipt_json, '$.reason')
+               WHEN 'not_your_worker' THEN 'agent_not_your_worker'
+             END)
+         FROM agent_cross_root_outbox WHERE owner=? AND op_id=? AND room=?",
+    )?;
     for msg in messages.iter_mut() {
         msg.pinned = pinned_set.contains(&msg.id);
         // Reactions grouped by emoji strictly preserving first-added insertion order.
@@ -1628,7 +1637,21 @@ fn enrich_messages(
         let seq = integer(msg.sequence)?;
         for delivery in &msg.deliveries {
             match delivery {
-                RoomDelivery::RemotePending { .. } => {}
+                RoomDelivery::RemotePending {
+                    root_id,
+                    session_id,
+                    op_id,
+                } => {
+                    let rejection: Option<Option<String>> = remote_receipt
+                        .query_row(params![owner, op_id.to_string(), session], |row| row.get(0))
+                        .optional()?;
+                    if let Some(Some(reason)) = rejection {
+                        states.push(RoomDeliveryState::Rejected {
+                            session_id: format!("maka://root/{root_id}/session/{session_id}"),
+                            reason,
+                        });
+                    }
+                }
                 RoomDelivery::Rejected { session_id, reason } => {
                     states.push(RoomDeliveryState::Rejected {
                         session_id: session_id.clone(),

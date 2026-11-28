@@ -1295,6 +1295,7 @@ async fn a_user_stop_cancels_what_the_user_queued_and_holds_the_rest_for_the_nex
         &spec,
         "from-another-session",
         Some(MessageOrigin::Session {
+            hop_count: None,
             execution: maka_agent_facts::durable::ExecutionIdentity {
                 session_id: "peer".into(),
                 turn_id: "peer-turn".into(),
@@ -1350,6 +1351,7 @@ async fn a_user_stop_cancels_what_the_user_queued_and_holds_the_rest_for_the_nex
         &spec,
         "continuation",
         Some(MessageOrigin::Session {
+            hop_count: None,
             execution: maka_agent_facts::durable::ExecutionIdentity {
                 session_id: spec.session_id.clone(),
                 turn_id: "current-turn".into(),
@@ -1949,6 +1951,7 @@ async fn verify_owned_content_and_run_revision_through_respect_pins_and_boundari
 
 fn from_session(session: &str, run: RunId) -> Option<MessageOrigin> {
     Some(MessageOrigin::Session {
+        hop_count: None,
         execution: maka_agent_facts::durable::ExecutionIdentity {
             session_id: session.into(),
             turn_id: format!("{session}-turn"),

@@ -37,8 +37,8 @@ use maka_agent_facts::{
 };
 use maka_agent_state::{
     cross_root::{
-        Dispatch, Inbox, NextOutgoing, Outgoing, PendingWatches, PublishCompletion, SetDispatch,
-        Watch,
+        Dispatch, Inbox, NextOutgoing, OriginalDirectDispatch, Outgoing, PendingWatches,
+        PublishCompletion, RecordDirectDispatch, SetDispatch, Watch,
     },
     queue::MessageResolution,
     room::Post,
@@ -184,7 +184,9 @@ impl Owner {
                 session_id: input.session_id,
             }));
         }
-        self.call_root(Operation {
+        let watches_completion = scope.identity.agent().is_some()
+            && !matches!(input.on_complete, Some(SessionNotifyMode::None));
+        let operation = Operation {
             op_id: request.operation,
             source_root: self.data_source.state_domain.clone(),
             target_root: target,
@@ -193,17 +195,43 @@ impl Owner {
                 input: Box::new(input),
                 caller: scope.identity.agent().cloned(),
             },
-        })
-        .await
-        .map(NativeMutation::Returned)
+        };
+        let router = self.root_router.as_ref().ok_or_else(|| {
+            format!(
+                "No cross-Root route configured for '{}'",
+                operation.target_root
+            )
+        })?;
+        let root = operation.target_root.clone();
+        let outgoing = outgoing(operation)?;
+        let op_id = outgoing.op_id;
+        let request = outgoing.request;
+        if watches_completion {
+            self.message_writer(scope)?
+                .write(RecordDirectDispatch {
+                    owner: self.run_owner(),
+                    outgoing: Outgoing {
+                        op_id,
+                        request: request.clone(),
+                    },
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let value = router
+            .call(&root, ENDPOINT, DELIVER, request, Some(op_id))
+            .await
+            .map_err(|e| e.to_string())?;
+        let receipt = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        Ok(NativeMutation::Returned(receipt))
     }
 
     async fn outgoing_hop(&self, scope: &Scope) -> Result<u8, String> {
         let hop = match scope.identity.agent() {
             None => 0,
             Some(execution) => self
-                .caller_room_hop(&execution.session_id, None)
-                .await
+                .caller_room_hop(execution, None)
+                .await?
                 .unwrap_or(0)
                 .saturating_add(1),
         };
@@ -243,8 +271,24 @@ impl Owner {
         if address.root_id() != self.data_source.state_domain {
             return Err("Read address belongs to another Root".into());
         }
+        let resource = address.into_parts().1;
+        let session_id = match &resource {
+            ResourceAddress::Session { session_id, .. }
+            | ResourceAddress::SessionToolResult { session_id, .. }
+            | ResourceAddress::SessionAttachment { session_id, .. } => session_id,
+            _ => unreachable!("Root qualifier only permits supported Session resources"),
+        };
+        if self
+            .scoped_session(scope, session_id)
+            .await?
+            .configuration
+            .incognito
+        {
+            return Err("Private Sessions cannot be read across Roots".into());
+        }
+
         use maka_files_native::{Output, resource};
-        let output = match address.into_parts().1 {
+        let output = match resource {
             ResourceAddress::Session {
                 session_id,
                 through,
@@ -268,35 +312,29 @@ impl Owner {
             ResourceAddress::SessionToolResult {
                 session_id,
                 event_id,
-            } => {
-                self.scoped_session(scope, &session_id).await?;
-                resource::read_tool_result(
-                    self.root_writer()?,
-                    self.run_owner(),
-                    session_id,
-                    event_id,
-                    request,
-                    &scope.cancellation,
-                )
-                .await
-                .map_err(|e| e.to_string())?
-            }
+            } => resource::read_tool_result(
+                self.root_writer()?,
+                self.run_owner(),
+                session_id,
+                event_id,
+                request,
+                &scope.cancellation,
+            )
+            .await
+            .map_err(|e| e.to_string())?,
             ResourceAddress::SessionAttachment {
                 session_id,
                 attachment_id,
-            } => {
-                self.scoped_session(scope, &session_id).await?;
-                resource::read_attachment(
-                    self.root_writer()?,
-                    self.run_owner(),
-                    session_id,
-                    attachment_id,
-                    request,
-                    &scope.cancellation,
-                )
-                .await
-                .map_err(|e| e.to_string())?
-            }
+            } => resource::read_attachment(
+                self.root_writer()?,
+                self.run_owner(),
+                session_id,
+                attachment_id,
+                request,
+                &scope.cancellation,
+            )
+            .await
+            .map_err(|e| e.to_string())?,
             _ => unreachable!("Root qualifier only permits supported Session resources"),
         };
         Ok(match output {
@@ -324,10 +362,20 @@ impl Owner {
         request: DeliveryRequest,
         transport_operation: &RecoveryRef,
         scope: &Scope,
+        peer: Option<&maka_host_runtime::application::host::PeerId>,
     ) -> Result<NativeMutation<Value>, String> {
         self.require_root_ingress(scope)?;
         let operation = request.operation;
         validate_id(&operation.source_root)?;
+        if let Some(peer) = peer
+            && let Some(root) = self
+                .root_router
+                .as_ref()
+                .and_then(|router| router.root_for_peer(peer))
+            && root != operation.source_root
+        {
+            return Err("cross_root_source_peer_mismatch".into());
+        }
         if operation.target_root != self.data_source.state_domain
             || operation.source_root == operation.target_root
         {
@@ -372,7 +420,7 @@ impl Owner {
                     .await?;
                 match result {
                     NativeMutation::Returned(value) => {
-                        settle(&writer, inbox, &value, Some(material))
+                        settle(&writer, inbox, &value, Some(material), None)
                     }
                     NativeMutation::Computed { change } => Ok(NativeMutation::Computed { change }),
                     NativeMutation::Commit { .. } => {
@@ -422,7 +470,10 @@ impl Owner {
                 self.admit_root_send(
                     send,
                     Some(origin),
-                    Some((destination, hop)),
+                    Some(SendCompletion::Watch {
+                        destination,
+                        hop_count: hop,
+                    }),
                     inbox,
                     transport_operation,
                     scope,
@@ -477,7 +528,10 @@ impl Owner {
                 self.admit_root_send(
                     to_send(*input),
                     Some(origin),
-                    destination.map(|destination| (destination, hop)),
+                    destination.map(|destination| SendCompletion::Watch {
+                        destination,
+                        hop_count: hop,
+                    }),
                     inbox,
                     transport_operation,
                     scope,
@@ -555,6 +609,13 @@ impl Owner {
                     }
                     CompletionDestination::Session { session_id } => {
                         validate_id(&session_id)?;
+                        let original = OriginalDirectDispatch {
+                            owner: self.run_owner(),
+                            op_id: original_op_id,
+                            target_root: inbox.source_root.clone(),
+                            worker_session: worker_session_id.clone(),
+                            caller_session: session_id.clone(),
+                        };
                         let send = new_send(session_id, text);
                         let origin = MessageOrigin::CrossRoot {
                             root_id: inbox.source_root.clone(),
@@ -564,7 +625,7 @@ impl Owner {
                         self.admit_root_send(
                             send,
                             Some(origin),
-                            None,
+                            Some(SendCompletion::Verify(original)),
                             inbox,
                             transport_operation,
                             scope,
@@ -580,7 +641,7 @@ impl Owner {
         self: &Arc<Self>,
         input: Send,
         origin: Option<MessageOrigin>,
-        destination: Option<(CompletionDestination, u8)>,
+        completion: Option<SendCompletion>,
         inbox: Inbox,
         request: &RecoveryRef,
         scope: &Scope,
@@ -598,25 +659,26 @@ impl Owner {
             .prepare_agent_send(input, message, origin, &key, request, scope)
             .await?
         {
-            PreparedSend::Returned(value) => settle(&writer, inbox, &value, None),
+            PreparedSend::Returned(value) => {
+                let original = match completion {
+                    Some(SendCompletion::Verify(original)) => Some(original),
+                    _ => None,
+                };
+                settle(&writer, inbox, &value, None, original)
+            }
             PreparedSend::Ready {
                 mut value,
                 statement,
             } => {
-                let watch = match (&mut value, destination) {
-                    (
-                        SendResult::Queued {
-                            session_id,
-                            message_id,
-                            completion,
-                            ..
-                        },
-                        Some((destination, hop_count)),
-                    ) => {
-                        *completion = Some(CompletionRegistration::Registered);
-                        Some(Watch {
-                            session: session_id.clone(),
-                            message: message_id.clone(),
+                let (watch, original) = match completion {
+                    Some(SendCompletion::Watch {
+                        destination,
+                        hop_count,
+                    }) => {
+                        value.completion = Some(CompletionRegistration::Registered);
+                        let watch = Watch {
+                            session: value.session_id.clone(),
+                            message: value.message_id.clone(),
                             route: serde_json::to_value(CompletionRoute {
                                 source_root: inbox.source_root.clone(),
                                 original_op_id: inbox.op_id,
@@ -624,19 +686,21 @@ impl Owner {
                                 destination,
                             })
                             .map_err(|e| e.to_string())?,
-                        })
+                        };
+                        (Some(watch), None)
                     }
-                    _ => None,
+                    Some(SendCompletion::Verify(original)) => (None, Some(original)),
+                    None => (None, None),
                 };
-                let receipt = serde_json::to_value(value).map_err(|e| e.to_string())?;
                 let change = writer
                     .prepare_result(|_| {
                         Ok(RootSend {
                             owner: self.run_owner(),
                             inbox,
-                            receipt,
+                            value,
                             statement,
                             watch,
+                            original,
                         })
                     })
                     .map_err(|e| e.to_string())?;
@@ -878,11 +942,20 @@ fn to_send(input: SessionSendInput) -> Send {
     }
 }
 
+enum SendCompletion {
+    Watch {
+        destination: CompletionDestination,
+        hop_count: u8,
+    },
+    Verify(OriginalDirectDispatch),
+}
+
 fn settle(
     writer: &DataWriter,
     inbox: Inbox,
     receipt: &impl Serialize,
     material: Option<Value>,
+    original: Option<OriginalDirectDispatch>,
 ) -> Result<NativeMutation<Value>, String> {
     let receipt = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
     let change = writer
@@ -891,6 +964,7 @@ fn settle(
                 inbox,
                 receipt,
                 material,
+                original,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -909,6 +983,7 @@ struct RecordReceipt {
     inbox: Inbox,
     receipt: Value,
     material: Option<Value>,
+    original: Option<OriginalDirectDispatch>,
 }
 
 impl Statement for RecordReceipt {
@@ -918,6 +993,9 @@ impl Statement for RecordReceipt {
     fn execute(self, db: &rusqlite::Connection) -> Result<Prepared<Value>, StoreError> {
         if let Some(original) = self.inbox.read(db)? {
             return Ok(unchanged(original));
+        }
+        if let Some(original) = &self.original {
+            original.verify(db)?;
         }
         self.inbox
             .record(db, &self.receipt, self.material.as_ref())?;
@@ -943,9 +1021,10 @@ impl Statement for RecordReceipt {
 struct RootSend {
     owner: RunOwner,
     inbox: Inbox,
-    receipt: Value,
+    value: super::send::QueuedSend,
     statement: Box<PreparedAgentSend>,
     watch: Option<Watch>,
+    original: Option<OriginalDirectDispatch>,
 }
 
 impl Statement for RootSend {
@@ -960,13 +1039,17 @@ impl Statement for RootSend {
         if let Some(original) = self.inbox.read(db)? {
             return Ok(unchanged(original));
         }
+        if let Some(original) = &self.original {
+            original.verify(db)?;
+        }
         let queued = self.statement.execute(db)?;
         if let Some(watch) = self.watch {
             watch.insert(db, &self.owner)?;
         }
-        self.inbox.record(db, &self.receipt, None)?;
+        let receipt = serde_json::to_value(self.value.receipt(queued.value.revision))?;
+        self.inbox.record(db, &receipt, None)?;
         Ok(Prepared {
-            value: self.receipt,
+            value: receipt,
             changed: true,
             notification: queued.notification,
         })
@@ -977,7 +1060,9 @@ impl Statement for RootSend {
     }
 
     fn isolated_rejection(error: &StoreError) -> bool {
-        Inbox::is_conflict(error) || PreparedAgentSend::isolated_rejection(error)
+        Inbox::is_conflict(error)
+            || OriginalDirectDispatch::is_missing(error)
+            || PreparedAgentSend::isolated_rejection(error)
     }
 }
 

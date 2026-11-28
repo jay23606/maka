@@ -253,7 +253,14 @@ impl Handler for Agent {
                 handler_rpc(&mut args, |owner, input, context| async move {
                     let operation = context.operation().ok_or("agent_mutation_required")?;
                     owner
-                        .deliver_root_operation(decode(input)?, operation, context.scope())
+                        .deliver_root_operation(
+                            decode(input)?,
+                            operation,
+                            context.scope(),
+                            context.caller().and_then(
+                                maka_host_runtime::application::Caller::authenticated_peer,
+                            ),
+                        )
                         .await?
                         .complete(&context)
                 })

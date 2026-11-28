@@ -19,6 +19,7 @@
 
 mod mirror_sync;
 pub(super) mod remote_access;
+mod root_routes;
 
 use clap::Args;
 use maka_event_log::root::{ROOT_MARKER, RootNamespaces, RootOwner};
@@ -32,6 +33,7 @@ use serde_json::json;
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -184,7 +186,7 @@ pub(super) async fn run_owned(
     let background = BackgroundRouting::load(owner.canonical_path()).await;
     let routing = match (remote, background) {
         (Some(remote), BackgroundRouting::Saved) => Routing::Override(remote),
-        (Some(_), BackgroundRouting::Joined(_)) => {
+        (Some(_), BackgroundRouting::Joined { .. }) => {
             return Err("this State Root uses Maka Server relay settings; omit --relay".into());
         }
         (_, background) => Routing::Background(background),
@@ -217,6 +219,7 @@ pub(super) async fn run_owned(
             })
             .unwrap_or(crate::application::Roots::Saved),
         None,
+        routing.root_router(),
     )
     .await?;
     serve_product(host, websocket, routing, cancellation).await
@@ -226,17 +229,41 @@ enum Routing {
     Background(BackgroundRouting),
 }
 
-enum BackgroundRouting {
+pub(super) enum BackgroundRouting {
     Saved,
-    Joined(crate::server::Membership),
+    Joined {
+        membership: crate::server::Membership,
+        router: Arc<root_routes::DirectoryRouter>,
+    },
     InvalidMembership,
 }
 
+impl Routing {
+    fn root_router(&self) -> Option<Arc<dyn maka_host_runtime::application::RootRouter>> {
+        match self {
+            Self::Override(_) => None,
+            Self::Background(routing) => routing.root_router(),
+        }
+    }
+}
+
 impl BackgroundRouting {
-    async fn load(root: &Path) -> Self {
+    pub(super) fn root_router(
+        &self,
+    ) -> Option<Arc<dyn maka_host_runtime::application::RootRouter>> {
+        match self {
+            Self::Joined { router, .. } => Some(router.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) async fn load(root: &Path) -> Self {
         match crate::server::Membership::load(root.to_owned()).await {
             Ok(None) => Self::Saved,
-            Ok(Some(membership)) => Self::Joined(membership),
+            Ok(Some(membership)) => Self::Joined {
+                membership,
+                router: Arc::default(),
+            },
             Err(error) => {
                 log::warn!("could not read Maka Server membership: {error}");
                 Self::InvalidMembership
@@ -290,7 +317,7 @@ async fn serve_product(
                 ReadyRouting::Override(transport, pairing_output)
             }
             Routing::Background(routing) => {
-                if matches!(routing, BackgroundRouting::Joined(_)) {
+                if matches!(routing, BackgroundRouting::Joined { .. }) {
                     ready["peerId"] = host.device_identity().public_key().to_string().into();
                 }
                 ReadyRouting::Background(routing)
@@ -322,7 +349,7 @@ async fn serve_product(
                     }
                 }
             }
-            ReadyRouting::Background(routing) => listen_with_routing(endpoint, websocket, &product, cancellation, routing).await
+            ReadyRouting::Background(routing) => listen(endpoint, websocket, &product, cancellation, routing).await
         };
         result.and(registration.remove().map_err(Into::into))
     }.await;
@@ -355,16 +382,6 @@ pub(super) async fn listen(
     websocket: Option<WebSocketListener>,
     product: &crate::application::ProductHost,
     cancellation: CancellationToken,
-) -> Result<(), HostError> {
-    let routing = BackgroundRouting::load(product.host.root_owner().canonical_path()).await;
-    listen_with_routing(endpoint, websocket, product, cancellation, routing).await
-}
-
-async fn listen_with_routing(
-    endpoint: super::endpoint::LocalEndpoint,
-    websocket: Option<WebSocketListener>,
-    product: &crate::application::ProductHost,
-    cancellation: CancellationToken,
     routing: BackgroundRouting,
 ) -> Result<(), HostError> {
     let host = &product.host;
@@ -381,7 +398,7 @@ async fn listen_with_routing(
             BackgroundRouting::Saved => {
                 remote_access::supervise(host, sender, updates, cancellation.clone()).await
             }
-            BackgroundRouting::Joined(membership) => {
+            BackgroundRouting::Joined { membership, router } => {
                 remote_access::supervise_joined(
                     product,
                     &endpoint.path,
@@ -389,6 +406,7 @@ async fn listen_with_routing(
                     updates,
                     cancellation.clone(),
                     membership,
+                    router,
                 )
                 .await;
                 Ok(())
