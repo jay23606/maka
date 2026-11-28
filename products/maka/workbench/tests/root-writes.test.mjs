@@ -21,7 +21,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRootWrites } from '../app/rootWrites.ts';
 
-test('an unacknowledged remote write is retried with its original Root, operation ID and input', async () => {
+test('a reopened Workbench restores the original Root, operation ID and input before retrying', async () => {
   for (const [method, input, value] of [
     [
       'send',
@@ -41,25 +41,24 @@ test('an unacknowledged remote write is retried with its original Root, operatio
   ]) {
     const commits = [];
     const calls = [];
-    const writes = createRootWrites(
-      method,
-      async (request) => {
-        calls.push(structuredClone(request));
-        if (
-          !commits.some(
-            ({ rootId, operationId }) =>
-              rootId === request.rootId && operationId === request.operationId,
-          )
-        ) {
-          commits.push(request);
-          if (request.rootId === 'a' && commits.length === 1) throw new Error('the reply was lost');
-        }
-        return { kind: 'returned', value };
-      },
-      () => {},
-    );
+    const dispatch = async (request) => {
+      calls.push(structuredClone(request));
+      if (
+        !commits.some(
+          ({ rootId, operationId }) =>
+            rootId === request.rootId && operationId === request.operationId,
+        )
+      ) {
+        commits.push(request);
+        if (request.rootId === 'a' && commits.length === 1) throw new Error('the reply was lost');
+      }
+      return { kind: 'returned', value };
+    };
+    const original = createRootWrites(method, dispatch, () => {});
+    await assert.rejects(original.start('a', 'shared-slot', input), /reply was lost/);
 
-    await assert.rejects(writes.start('a', 'shared-slot', input), /reply was lost/);
+    const writes = createRootWrites(method, dispatch, () => {});
+    writes.restore([{ scope: 'shared-slot', write: calls[0] }]);
     // An operation in the same slot on another machine is independent.
     assert.deepEqual(await writes.start('b', 'shared-slot', input), value);
     assert.throws(
@@ -75,4 +74,32 @@ test('an unacknowledged remote write is retried with its original Root, operatio
     );
     assert.throws(() => writes.retry('a', 'shared-slot'), /No operation/);
   }
+});
+
+test('multiple journal entries in one conversation block a new send until each is confirmed', async () => {
+  const calls = [];
+  const writes = createRootWrites(
+    'send',
+    async ({ operationId }) => {
+      calls.push(operationId);
+      return { kind: 'returned', value: { sessionId: 'chat', kind: 'accepted' } };
+    },
+    () => {},
+  );
+  const entry = (operationId) => ({
+    scope: 'chat',
+    write: { rootId: 'remote', operationId, method: 'send', input: { sessionId: 'chat' } },
+  });
+  writes.restore([entry('older'), entry('newer')]);
+  writes.restore([entry('older'), entry('newer')]);
+
+  assert.deepEqual(
+    writes.all().map(({ operationId }) => operationId),
+    ['older'],
+  );
+  await writes.retry('remote', 'chat');
+  assert.throws(() => writes.start('remote', 'chat', {}), /awaiting confirmation/);
+  await writes.retry('remote', 'chat');
+  assert.deepEqual(calls, ['older', 'newer']);
+  assert.deepEqual(writes.all(), []);
 });

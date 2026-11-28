@@ -29,16 +29,23 @@ use maka_remote_client::{
     FleetRouter, PendingOperationJournal, RemoteCallHandle, RemoteClientError,
     RemoteHostConnection, RemoteSubscription, RootId, TlsTrust,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     future::Future,
+    path::PathBuf,
     sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 use tokio::sync::{Mutex, OnceCell};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
+
+#[cfg(test)]
+mod tests;
+
+const WORKBENCH_SCOPE: &str = "workbench";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RootKind {
@@ -112,7 +119,48 @@ pub enum RootMutation {
     Rejected(String),
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRootMutation {
+    pub root_id: RootId,
+    pub operation_id: Uuid,
+    pub endpoint: String,
+    pub method: String,
+    pub input: Value,
+}
+
 impl RemoteMutations {
+    async fn open(path: PathBuf) -> Result<Self> {
+        let journal = PendingOperationJournal::open(path).await.map_err(error)?;
+        let router = FleetRouter::new(journal.clone());
+        Ok(Self {
+            router,
+            journal,
+            active: StdMutex::default(),
+        })
+    }
+
+    async fn pending(&self, root_id: &RootId) -> Result<Vec<PendingRootMutation>> {
+        let unresolved = self.journal.unresolved(root_id).await.map_err(error)?;
+        tokio::task::spawn_blocking(move || {
+            unresolved
+                .into_iter()
+                .filter(|operation| operation.scope == WORKBENCH_SCOPE)
+                .map(|operation| {
+                    Ok(PendingRootMutation {
+                        root_id: operation.root_id,
+                        operation_id: operation.op_id,
+                        endpoint: operation.endpoint,
+                        method: operation.method,
+                        input: serde_json::from_str(&operation.payload_json).map_err(error)?,
+                    })
+                })
+                .collect()
+        })
+        .await
+        .map_err(error)?
+    }
+
     async fn mutate(
         &self,
         calls: &RemoteCallHandle,
@@ -133,7 +181,7 @@ impl RemoteMutations {
             .call_remote_idempotent(
                 calls,
                 id,
-                "workbench",
+                WORKBENCH_SCOPE,
                 (endpoint, method, input),
                 maka_remote_client::Attachments::new(),
                 |_| std::future::ready(()),
@@ -352,6 +400,14 @@ impl FleetClient {
         })
     }
 
+    /// List this admitted Root's interrupted Workbench writes from the client journal.
+    pub async fn pending_mutations(&self, root_id: &RootId) -> Result<Vec<PendingRootMutation>> {
+        match self.root(root_id)?.target {
+            Target::Local(_) => Ok(Vec::new()),
+            Target::Remote(_, _) => self.mutations().await?.pending(root_id).await,
+        }
+    }
+
     pub async fn close_remotes(&self) {
         {
             let mut remotes = self.remotes.lock().unwrap();
@@ -372,15 +428,8 @@ impl FleetClient {
 
     async fn mutations(&self) -> Result<&RemoteMutations> {
         self.mutations
-            .get_or_try_init(|| async {
-                let path = self.local.0.journal.path().with_extension("remote.sqlite");
-                let journal = PendingOperationJournal::open(path).await.map_err(error)?;
-                let router = FleetRouter::new(journal.clone());
-                Ok(RemoteMutations {
-                    router,
-                    journal,
-                    active: StdMutex::default(),
-                })
+            .get_or_try_init(|| {
+                RemoteMutations::open(self.local.0.journal.path().with_extension("remote.sqlite"))
             })
             .await
     }

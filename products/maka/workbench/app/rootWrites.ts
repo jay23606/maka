@@ -29,6 +29,8 @@ export type RootWrite<M extends RootWriteMethod> = Readonly<{
   input: Input<'agent', M>;
 }>;
 
+export type PendingRootWrite = { [M in RootWriteMethod]: RootWrite<M> }[RootWriteMethod];
+
 export type RootMutationReply<M extends RootWriteMethod> =
   | { kind: 'returned'; value: Output<'agent', M> }
   | { kind: 'rejected'; error: string };
@@ -47,42 +49,63 @@ export function createRootWrites<M extends RootWriteMethod>(
   dispatch: (write: RootWrite<M>) => Promise<RootMutationReply<M>>,
   changed: () => void,
 ) {
-  const pending = new Map<string, RootWrite<M>>();
-  const running = new Map<RootWrite<M>, Promise<Output<'agent', M>>>();
+  const pending = new Map<string, RootWrite<M>[]>();
+  const running = new Map<string, Promise<Output<'agent', M>>>();
   const key = (rootId: string, scope: string) => JSON.stringify([rootId, scope]);
+  const get = (rootId: string, scope: string) => pending.get(key(rootId, scope))?.[0];
 
   const run = (scope: string, write: RootWrite<M>) => {
-    const existing = running.get(write);
+    const existing = running.get(write.operationId);
     if (existing) return existing;
     const slot = key(write.rootId, scope);
     const result = (async () => {
       const reply = await dispatch(write);
-      pending.delete(slot);
+      const remaining = pending
+        .get(slot)
+        ?.filter(({ operationId }) => operationId !== write.operationId);
+      if (remaining?.length) pending.set(slot, remaining);
+      else pending.delete(slot);
       if (reply.kind === 'rejected') throw new Error(reply.error);
       return reply.value;
     })().finally(() => {
-      running.delete(write);
+      running.delete(write.operationId);
       changed();
     });
-    running.set(write, result);
+    running.set(write.operationId, result);
     changed();
     return result;
   };
 
   return {
-    get: (rootId: string, scope: string) => pending.get(key(rootId, scope)),
-    all: () => [...pending.values()],
-    running: (write: RootWrite<M>) => running.has(write),
+    get,
+    all: () => [...pending.values()].map(([write]) => write!),
+    running: (write: RootWrite<M>) => running.has(write.operationId),
+    restore(entries: readonly { scope: string; write: RootWrite<M> }[]) {
+      const restored = new Map<string, Map<string, RootWrite<M>>>();
+      for (const { scope, write } of entries) {
+        const slot = key(write.rootId, scope);
+        const writes = restored.get(slot) ?? new Map<string, RootWrite<M>>();
+        writes.set(write.operationId, write);
+        restored.set(slot, writes);
+      }
+      // Journal rows arrive oldest first. Preserve a local intent that failed before it reached SQLite.
+      for (const [slot, writes] of restored) {
+        for (const write of pending.get(slot) ?? [])
+          if (!writes.has(write.operationId)) writes.set(write.operationId, write);
+        pending.set(slot, [...writes.values()]);
+      }
+      if (restored.size) changed();
+    },
     start(rootId: string, scope: string, input: Input<'agent', M>) {
       const slot = key(rootId, scope);
       if (pending.has(slot))
         throw new Error('An operation in this scope is awaiting confirmation.');
       const write = rootWrite(rootId, method, input);
-      pending.set(slot, write);
+      pending.set(slot, [write]);
       return run(scope, write);
     },
     retry(rootId: string, scope: string) {
-      const write = pending.get(key(rootId, scope));
+      const write = get(rootId, scope);
       if (!write) throw new Error('No operation in this scope is awaiting confirmation.');
       return run(scope, write);
     },

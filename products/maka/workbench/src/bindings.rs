@@ -499,6 +499,26 @@ impl ApplicationHost {
         .await
     }
 
+    pub async fn root_pending_writes(
+        this: Instance<Self>,
+        root_id: String,
+    ) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        let root_id = root_id
+            .parse::<RootId>()
+            .map_err(|error| error.to_string())?;
+        execute(owner.clone(), async move {
+            let mut writes = owner.fleet.pending_mutations(&root_id).await?;
+            writes.retain(|write| {
+                write.endpoint == "agent"
+                    && matches!(write.method.as_str(), "create" | "send" | "respond")
+            });
+            serde_json::to_value(writes).map_err(|error| error.to_string())
+        })
+        .await
+    }
+
     /// Repeat with the original ID and input to reconcile a remote write.
     pub async fn root_mutate(
         this: Instance<Self>,

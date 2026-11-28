@@ -85,7 +85,7 @@ import { RemoteConversation } from './RemoteConversation';
 import { ConnectComputer, RootSidebar } from './RootSidebar';
 import { WorkspacePicker } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
-import { connectRoot, listRoots, mutateRoot, rootClient } from './rootClient';
+import { connectRoot, listRoots, mutateRoot, pendingRootWrites, rootClient } from './rootClient';
 import { createRootWrites, rootWrite } from './rootWrites';
 import {
   creationTarget,
@@ -166,6 +166,9 @@ function App(
   const creates = createRootWrites('create', mutateRoot, onWritesChanged);
   const sends = createRootWrites('send', mutateRoot, onWritesChanged);
   const approvals = createRootWrites('respond', mutateRoot, onWritesChanged);
+  const writeLoads = signal(new Map<string, symbol | true>());
+  const canWrite = (root: RootInfo) =>
+    root.kind === 'local' || writeLoads().get(root.rootId) === true;
   const retryCreation = () => {
     writesChanged();
     const root = target();
@@ -260,10 +263,18 @@ function App(
   let rootsRead = 0;
   const refreshRoots = async () => {
     const read = ++rootsRead;
+    const navigation = navigationGeneration;
     const found = await listRoots();
     if (!alive || rootsRead !== read) return;
+    const connected = new Set(found.filter((root) => root.connected).map((root) => root.rootId));
+    const loads = writeLoads();
+    const live = new Map([...loads].filter(([id]) => connected.has(id)));
+    if (live.size !== loads.size) writeLoads.set(live);
     const previous = roots();
     if (JSON.stringify(previous) !== JSON.stringify(found)) roots.set(found);
+    for (const root of found) {
+      if (root.connected) void loadRootWrites(root, navigation);
+    }
   };
   const reportRoots = (reason: unknown) =>
     toast.show({
@@ -276,7 +287,7 @@ function App(
     roots,
     checkConnections,
   );
-  if (showComputers()) void refreshRoots().catch(reportRoots);
+  if (showComputers() || remote()) void refreshRoots().catch(reportRoots);
   const mainWindow = currentWindow();
   const plugins = createWorkbenchPlugins(runtime, {
     sessionId: selected,
@@ -575,13 +586,15 @@ function App(
       if (localRoot()) chooseTarget(localRoot()!.rootId);
     });
   };
-  const createScoped = async (
-    root: RootInfo,
-    workspace?: AgentWorkspaceSelection,
-    navigation = navigationGeneration,
-  ) => {
-    if (creating() || blocked() || !roots().find(({ rootId }) => rootId === root.rootId)?.connected)
+  const createScoped = async (root: RootInfo, workspace?: AgentWorkspaceSelection) => {
+    if (
+      creating() ||
+      blocked() ||
+      !canWrite(root) ||
+      !roots().find(({ rootId }) => rootId === root.rootId)?.connected
+    )
       return;
+    const navigation = navigationGeneration;
     creating.set(true);
     try {
       const { rootId } = root;
@@ -600,9 +613,7 @@ function App(
         if (reply.kind === 'rejected') throw new Error(reply.error);
         return reply.value;
       })();
-      if (result.kind !== 'created') throw new UiError('Could not open the conversation.');
-      if (alive && navigation === navigationGeneration)
-        await openScoped({ rootId: root.rootId, sessionId: result.session.id });
+      await showCreated(rootId, result, navigation);
     } catch (reason) {
       if (alive)
         toast.show({
@@ -612,6 +623,15 @@ function App(
     } finally {
       creating.set(false);
     }
+  };
+  const showCreated = async (
+    rootId: string,
+    result: Output<'agent', 'create'>,
+    navigation: number,
+  ) => {
+    if (result.kind !== 'created') throw new UiError('Could not open the conversation.');
+    if (alive && navigation === navigationGeneration)
+      await openScoped({ rootId, sessionId: result.session.id });
   };
   const resumeRootWrites = (root: RootInfo, navigation: number) => {
     const { rootId } = root;
@@ -641,14 +661,63 @@ function App(
         })
         .catch(report('Could not submit the answer.'));
     }
-    if (creates.get(rootId, 'create')) void createScoped(root, undefined, navigation);
+    const create = creates.get(rootId, 'create');
+    if (create && !creates.running(create))
+      void creates
+        .retry(rootId, 'create')
+        .then((result) => showCreated(rootId, result, navigation))
+        .catch(report('Could not open the conversation.'));
   };
+  async function loadRootWrites(root: RootInfo, navigation: number, reconnect = false) {
+    const { rootId } = root;
+    if (root.kind !== 'remote' || (!reconnect && writeLoads().has(rootId))) return;
+    const load = Symbol();
+    writeLoads.update((previous) => new Map(previous).set(rootId, load));
+    const current = () => alive && writeLoads().get(rootId) === load;
+    try {
+      const writes = await pendingRootWrites(rootId);
+      if (!current()) return;
+      batch(() => {
+        creates.restore(
+          writes.flatMap((write) =>
+            write.method === 'create' ? [{ scope: 'create', write }] : [],
+          ),
+        );
+        sends.restore(
+          writes.flatMap((write) =>
+            write.method === 'send' ? [{ scope: write.input.sessionId, write }] : [],
+          ),
+        );
+        approvals.restore(
+          writes.flatMap((write) =>
+            write.method === 'respond' ? [{ scope: write.input.requestId, write }] : [],
+          ),
+        );
+        writeLoads.update((previous) => new Map(previous).set(rootId, true));
+      });
+    } catch (reason) {
+      if (!current()) return;
+      writeLoads.update((previous) => {
+        const next = new Map(previous);
+        next.delete(rootId);
+        return next;
+      });
+      toast.show({
+        tone: 'danger',
+        message: renderText(errorText(reason, 'Could not load computers.')),
+        actions: [{ label: tr('Retry'), onPress: checkConnections }],
+      });
+      return;
+    }
+    resumeRootWrites(root, navigation);
+  }
   let pickerInstance = 0;
   const newScoped = () => {
     const root = target();
     if (
       !root?.connected ||
       !root.endpoints.includes('agent') ||
+      !canWrite(root) ||
       creating() ||
       blocked() ||
       picker() ||
@@ -957,7 +1026,10 @@ function App(
         computersDialog.set(false);
         newScoped();
       }}
-      creating={creating}
+      creating={() => {
+        const root = target();
+        return creating() || (root !== undefined && !canWrite(root));
+      }}
       retryCreation={retryCreation}
       connect={() => {
         computersDialog.set(false);
@@ -1113,7 +1185,7 @@ function App(
                     <RemoteConversation
                       root={root()!}
                       session={ref()}
-                      blocked={blocked}
+                      blocked={() => blocked() || !canWrite(root()!)}
                       local={showLocal}
                       browser={{
                         get navigationDocked() {
@@ -1261,13 +1333,13 @@ function App(
             const root = await connectRoot(input);
             if (!alive) return;
             rootsRead++;
+            void loadRootWrites(root, navigation, true);
             roots.update((current) => [
               ...current.filter(({ rootId }) => rootId !== root.rootId),
               root,
             ]);
             chooseTarget(root.rootId);
             checkConnections();
-            resumeRootWrites(root, navigation);
           }}
         />
       </If>
@@ -1296,6 +1368,7 @@ function App(
                 current={() =>
                   picker()?.instance === instance &&
                   !blocked() &&
+                  canWrite(root) &&
                   !!roots().find(({ rootId }) => rootId === root.rootId)?.connected
                 }
                 close={(id) => {

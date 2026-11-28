@@ -19,7 +19,7 @@
 
 import { host } from 'maka/host';
 import type { Method, Input, Output } from './host';
-import type { RootMutationReply, RootWrite, RootWriteMethod } from './rootWrites';
+import type { PendingRootWrite, RootMutationReply, RootWrite, RootWriteMethod } from './rootWrites';
 import type { RootInfo } from './scopedRoots';
 
 type Endpoint = 'agent' | 'settings';
@@ -37,6 +37,8 @@ export type RootSubscription<T> = {
 // The native RootInfo constructor only emits the two Root kinds.
 export const listRoots = () => host.listRoots() as Promise<RootInfo[]>;
 export const connectRoot = (input: ConnectRoot) => host.connectRoot(input) as Promise<RootInfo>;
+export const pendingRootWrites = (rootId: string) =>
+  host.rootPendingWrites(rootId) as Promise<PendingRootWrite[]>;
 
 export function mutateRoot<M extends RootWriteMethod>(write: RootWrite<M>) {
   return host.rootMutate(
