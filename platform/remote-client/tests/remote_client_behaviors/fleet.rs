@@ -24,7 +24,37 @@ use maka_remote_client::{
     RootId, RootTransport, ServerDeviceRole, ServerDirectorySnapshot,
 };
 use std::io;
-use tokio::{sync::oneshot, task::JoinSet};
+use tokio::{
+    sync::{Notify, oneshot},
+    task::JoinSet,
+};
+
+const CLEANUP_FAILURE: &str = "fixture cleanup failed after business result";
+
+#[derive(Default)]
+pub(super) struct CleanupGate {
+    reached: Notify,
+    release: Notify,
+}
+
+impl CleanupGate {
+    pub(super) fn hold(self: Arc<Self>, context: &Context) -> Result<(), String> {
+        let mut ticket = context
+            .scope()
+            .resources
+            .reserve()
+            .map_err(|err| err.to_string())?;
+        ticket.start();
+        let cancellation = context.scope().cancellation.clone();
+        tokio::spawn(async move {
+            cancellation.cancelled().await;
+            self.reached.notify_one();
+            self.release.notified().await;
+            ticket.complete(Err(CLEANUP_FAILURE.into()));
+        });
+        Ok(())
+    }
+}
 
 async fn paired_client(
     host: &Arc<Host>,
@@ -32,7 +62,7 @@ async fn paired_client(
     identity: &DeviceIdentity,
     saved: &SavedHosts,
     cancel: &CancellationToken,
-    servers: &mut JoinSet<()>,
+    servers: &mut JoinSet<Result<(), String>>,
 ) -> (maka_remote_client::HostProfile, RemoteHostConnection) {
     let relay = Relay::new(route, None, Some(TOKEN.into())).unwrap();
     let transport = HostPeerTransport::bind(host, &[relay], true).await.unwrap();
@@ -40,12 +70,17 @@ async fn paired_client(
     let (sender, ingress) = HostPeerTransport::ingress();
     servers.spawn({
         let cancel = cancel.clone();
-        async move { transport.serve(sender, cancel, |_, _| {}).await.unwrap() }
+        async move {
+            transport
+                .serve(sender, cancel, |_, _| {})
+                .await
+                .map_err(|error| error.to_string())
+        }
     });
     servers.spawn({
         let host = Arc::clone(host);
         let cancel = cancel.clone();
-        async move { host.serve_peer_streams(ingress, cancel).await.unwrap() }
+        async move { host.serve_peer_streams(ingress, cancel).await }
     });
     let invite = host
         .prepare_peer_pairing(PeerPairingOptions {
@@ -196,6 +231,7 @@ async fn explicit_fleet_routes_and_reopens_unacknowledged_operations() {
         ));
 
         stage = "interrupting mutation delivery";
+        let witness = PendingOperationJournal::open(&journal_path).await.unwrap();
         let pending_id = Uuid::new_v4();
         let uncertain_id = Uuid::new_v4();
         let (sent, mut acknowledged) = oneshot::channel();
@@ -205,16 +241,26 @@ async fn explicit_fleet_routes_and_reopens_unacknowledged_operations() {
         ] {
             fleet.register(a.clone(), Arc::new(InterruptedTransport {
                 connection: remote_a.clone(),
-                journal: PendingOperationJournal::open(&journal_path).await.unwrap(),
+                journal: witness.clone(),
                 interrupt: std::sync::Mutex::new(Some(interrupt)),
             })).unwrap();
-            let call = fleet.call_idempotent(&a, id, "session", "probe", "record", payload);
+            let call = fleet.call_idempotent(&a, id, "session", "probe", "record", payload.clone());
             if id == uncertain_id {
                 assert!(matches!(call.await, Err(RemoteClientError::Io(error)) if error.kind() == io::ErrorKind::ConnectionReset));
+                assert!(matches!(
+                    fleet.call_idempotent(&a, id, "session", "probe", "record", payload).await,
+                    Err(RemoteClientError::OperationNeedsReconciliation(op)) if op == id
+                ));
             } else {
                 tokio::select! {
                     result = call => panic!("received a result before simulating app termination: {result:?}"),
-                    result = &mut acknowledged => result.unwrap(),
+                    () = async {
+                        (&mut acknowledged).await.unwrap();
+                        assert!(matches!(
+                            fleet.call_idempotent(&a, id, "session", "probe", "record", payload).await,
+                            Err(RemoteClientError::OperationInProgress(op)) if op == id
+                        ));
+                    } => {}
                 }
             }
         }
@@ -223,7 +269,8 @@ async fn explicit_fleet_routes_and_reopens_unacknowledged_operations() {
             Err(RemoteClientError::OperationConflict(id)) if id == uncertain_id
         ));
         drop(fleet);
-        drop(journal);
+        witness.close().await.unwrap();
+        journal.close().await.unwrap();
         stage = "closing the original client";
         Arc::into_inner(remote_a).unwrap().close().await.unwrap();
 
@@ -244,10 +291,6 @@ async fn explicit_fleet_routes_and_reopens_unacknowledged_operations() {
         );
         assert_eq!(first.unwrap(), json!({"recorded": {"message": "lost response"}, "count": 1}));
         assert_eq!(second.unwrap(), json!({"recorded": {"message": "killed before saving"}, "count": 2}));
-        assert_eq!(
-            fleet.call_idempotent(&a, uncertain_id, "session", "probe", "record", json!({"message": "lost response"})).await.unwrap(),
-            json!({"recorded": {"message": "lost response"}, "count": 1})
-        );
         assert!(matches!(
             fleet.call_idempotent(&a, uncertain_id, "session", "probe", "record", json!({"message": "different"})).await,
             Err(RemoteClientError::OperationConflict(id)) if id == uncertain_id
@@ -262,22 +305,126 @@ async fn explicit_fleet_routes_and_reopens_unacknowledged_operations() {
             ));
         }
         assert_eq!(journal.get(failed).await.unwrap().unwrap().state, OperationState::Failed);
+        let denied = Uuid::new_v4();
+        let denial = fleet.call_idempotent(&a, denied, "session", "probe", "record", Value::Null).await.unwrap_err();
+        let RemoteClientError::HostRejected(denial) = denial else {
+            panic!("expected a prepare rejection, got {denial:?}")
+        };
+        assert_eq!(journal.get(denied).await.unwrap().unwrap().state, OperationState::Failed);
         assert!(journal.unresolved(&a).await.unwrap().is_empty());
         drop(fleet.unregister(&a));
         assert!(matches!(fleet.get(&a), Err(RemoteClientError::UnknownRoot(root)) if root == a));
+        let expected = json!({"recorded": {"message": "lost response"}, "count": 1});
+        assert_eq!(
+            fleet.call_idempotent(&a, uncertain_id, "session", "probe", "record", json!({"message": "lost response"})).await.unwrap(),
+            expected,
+        );
+        assert_eq!(fleet.reconcile(&a, uncertain_id, "receipts").await.unwrap(), expected);
+        assert!(matches!(
+            fleet.call_idempotent(&a, denied, "session", "probe", "record", Value::Null).await,
+            Err(RemoteClientError::HostRejected(cached)) if cached == denial
+        ));
+        assert!(matches!(
+            fleet.call_idempotent(&a, uncertain_id, "session", "probe", "record", json!({"message": "changed offline"})).await,
+            Err(RemoteClientError::OperationConflict(op)) if op == uncertain_id
+        ));
 
         stage = "shutting down both Hosts";
         cancel.cancel();
         while let Some(result) = servers.join_next().await {
-            result.unwrap();
+            result.unwrap().unwrap();
         }
         host_a.shutdown().await.unwrap();
         host_b.shutdown().await.unwrap();
         relay.shutdown().await.unwrap();
+        journal.close().await.unwrap();
         drop(dir_a);
     })
     .await
     .unwrap_or_else(|error| panic!("Fleet behavior test timed out while {stage}: {error}"));
+}
+
+#[tokio::test]
+async fn reconcile_preserves_the_result_while_host_cleanup_is_blocked() {
+    timeout(DEADLINE, async {
+        let gate = Arc::new(CleanupGate::default());
+        let (_root_dir, host) = logs_host_with_cleanup(Some(gate.clone())).await;
+        let (relay, route) = https_relay().await;
+        let client_dir = tempfile::tempdir().unwrap();
+        let identity = DeviceIdentity::load_or_create(&client_dir.path().join("device.ed25519")).unwrap();
+        let saved = SavedHosts::load(client_dir.path().join("hosts.json")).unwrap();
+        let path = client_dir.path().join("journal.sqlite");
+        let journal = PendingOperationJournal::open(&path).await.unwrap();
+        let fleet = FleetRouter::new(journal.clone());
+        let cancel = CancellationToken::new();
+        let _cancel = cancel.clone().drop_guard();
+        let mut servers = JoinSet::new();
+        let (_, remote) = paired_client(&host, &route, &identity, &saved, &cancel, &mut servers).await;
+        let root = remote.root_id().parse::<RootId>().unwrap();
+        let remote = Arc::new(remote);
+        fleet.register(root.clone(), remote.clone()).unwrap();
+        let id = Uuid::new_v4();
+        let expected = json!({"recorded": {"message": "saved"}, "count": 1});
+        {
+            let call = fleet.call_idempotent(&root, id, "session", "probe", "record", json!({"message": "saved"}));
+            tokio::select! {
+                result = call => panic!("original call completed before cleanup was released: {result:?}"),
+                () = gate.reached.notified() => {}
+            }
+        }
+
+        let result = fleet.reconcile(&root, id, "receipts").await;
+        assert!(matches!(
+            result,
+            Err(RemoteClientError::MutationCleanupUnconfirmed { result, .. })
+                if matches!(*result, Ok(ref value) if value == &expected)
+        ));
+        drop(fleet);
+        journal.close().await.unwrap();
+        let journal = PendingOperationJournal::open(&path).await.unwrap();
+        let [operation]: [_; 1] = journal.unresolved(&root).await.unwrap().try_into().ok().unwrap();
+        assert_eq!(operation.op_id, id);
+        assert_eq!(operation.state, OperationState::Uncertain);
+        let provisional: Value = serde_json::from_str(&operation.unconfirmed_receipt_json.unwrap()).unwrap();
+        assert_eq!(provisional["kind"], "cleanup_unconfirmed");
+        assert_eq!(provisional["value"]["result"]["Ok"], expected);
+        assert!(operation.receipt_json.is_none());
+
+        let fleet = FleetRouter::new(journal.clone());
+        fleet.register(root.clone(), remote.clone()).unwrap();
+        gate.release.notify_one();
+        loop {
+            match fleet.reconcile(&root, id, "receipts").await {
+                Err(RemoteClientError::MutationCleanupUnconfirmed { .. }) => tokio::task::yield_now().await,
+                Err(RemoteClientError::MutationCleanup { diagnostic, result, .. }) => {
+                    assert!(diagnostic.contains(CLEANUP_FAILURE), "{diagnostic}");
+                    assert_eq!(result.unwrap(), expected);
+                    break;
+                }
+                other => panic!("expected the original business result and failed cleanup: {other:?}"),
+            }
+        }
+        assert!(journal.unresolved(&root).await.unwrap().is_empty());
+        let operation = journal.get(id).await.unwrap().unwrap();
+        assert_eq!(operation.state, OperationState::Settled);
+        assert!(operation.unconfirmed_receipt_json.is_none());
+        assert!(operation.receipt_json.is_some());
+        drop(fleet.unregister(&root));
+        assert!(matches!(
+            fleet.reconcile(&root, id, "receipts").await,
+            Err(RemoteClientError::MutationCleanup { diagnostic, .. }) if diagnostic.contains(CLEANUP_FAILURE)
+        ));
+        Arc::into_inner(remote).unwrap().close().await.unwrap();
+        journal.close().await.unwrap();
+        cancel.cancel();
+        let errors: Vec<_> = servers.join_all().await.into_iter().filter_map(Result::err).collect();
+        let [error] = errors.as_slice() else { panic!("expected exactly one Host failure: {errors:?}") };
+        assert!(error.contains(CLEANUP_FAILURE), "{error}");
+        assert!(host.shutdown().await.unwrap_err().contains(CLEANUP_FAILURE));
+        relay.shutdown().await.unwrap();
+    })
+    .await
+    .expect("cleanup receipt test timed out");
 }
 
 #[test]
@@ -309,4 +456,197 @@ fn directory_roundtrips_the_server_wire_shape() {
     );
     assert_eq!(directory.revoked_peers[0].as_str(), peer);
     assert_eq!(serde_json::to_value(directory).unwrap(), json);
+}
+
+struct ReplayTransport {
+    root: RootId,
+    read_started: Notify,
+    release_read: Notify,
+    attempts: AtomicUsize,
+    reject: std::sync::atomic::AtomicBool,
+}
+
+impl ReplayTransport {
+    fn new(root: RootId) -> Self {
+        Self {
+            root,
+            read_started: Notify::new(),
+            release_read: Notify::new(),
+            attempts: AtomicUsize::new(0),
+            reject: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl RootTransport for ReplayTransport {
+    fn root_id(&self) -> &str {
+        self.root.as_str()
+    }
+
+    fn call<'a>(
+        &'a self,
+        endpoint: &'a str,
+        method: &'a str,
+        reference: Value,
+    ) -> BoxFuture<'a, Result<Value, RemoteClientError>> {
+        Box::pin(async move {
+            assert_eq!((endpoint, method), ("receipts", "read"));
+            self.read_started.notify_one();
+            self.release_read.notified().await;
+            Ok(json!({"reference": reference, "receipt": {"kind": "not_recorded"}}))
+        })
+    }
+
+    fn prepare_mutation<'a>(
+        &'a self,
+        op_id: Uuid,
+        endpoint: &'a str,
+        method: &'a str,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Box<dyn PreparedRootMutation>, RemoteClientError>> {
+        assert_eq!((endpoint, method, params), ("probe", "record", json!({})));
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+        let outcome = if self.reject.load(Ordering::SeqCst) {
+            Err(RemoteClientError::HostRejected(
+                "fixture prepare rejected".into(),
+            ))
+        } else {
+            Ok(Box::new(ReplayMutation {
+                reference: json!({"operation": op_id}),
+                attempt,
+            }) as Box<dyn PreparedRootMutation>)
+        };
+        Box::pin(std::future::ready(outcome))
+    }
+}
+
+struct ReplayMutation {
+    reference: Value,
+    attempt: usize,
+}
+
+impl PreparedRootMutation for ReplayMutation {
+    fn reference(&self) -> &Value {
+        &self.reference
+    }
+
+    fn confirm(self: Box<Self>) -> BoxFuture<'static, Result<Value, RemoteClientError>> {
+        let result = if self.attempt == 0 {
+            Err(io::Error::from(io::ErrorKind::ConnectionReset).into())
+        } else {
+            Ok(json!({"attempt": self.attempt}))
+        };
+        Box::pin(std::future::ready(result))
+    }
+}
+
+#[tokio::test]
+async fn reconcile_keeps_its_transport_and_preserves_a_bound_request_on_prepare_rejection() {
+    timeout(DEADLINE, async {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = PendingOperationJournal::open(dir.path().join("journal.sqlite"))
+            .await
+            .unwrap();
+        let fleet = FleetRouter::new(journal.clone());
+        let root: RootId = "local-probe".parse().unwrap();
+        let original = Arc::new(ReplayTransport::new(root.clone()));
+        fleet.register(root.clone(), original.clone()).unwrap();
+        let id = Uuid::new_v4();
+        assert!(matches!(
+            fleet.call_idempotent(&root, id, "session", "probe", "record", json!({})).await,
+            Err(RemoteClientError::Io(error)) if error.kind() == io::ErrorKind::ConnectionReset
+        ));
+
+        original.reject.store(true, Ordering::SeqCst);
+        original.release_read.notify_one();
+        assert!(matches!(
+            fleet.reconcile(&root, id, "receipts").await,
+            Err(RemoteClientError::OperationNeedsReconciliation(op)) if op == id
+        ));
+        let [operation]: [_; 1] = journal
+            .unresolved(&root)
+            .await
+            .unwrap()
+            .try_into()
+            .ok()
+            .unwrap();
+        assert_eq!(operation.op_id, id);
+        assert_eq!(operation.state, OperationState::Uncertain);
+        assert!(operation.reference_json.is_some());
+
+        original.reject.store(false, Ordering::SeqCst);
+        original.read_started.notified().await; // The previous receipt read.
+        let replacement = Arc::new(ReplayTransport::new(root.clone()));
+        let (result, ()) = tokio::join!(fleet.reconcile(&root, id, "receipts"), async {
+            original.read_started.notified().await;
+            fleet.register(root.clone(), replacement).unwrap();
+            original.release_read.notify_one();
+        });
+        assert_eq!(result.unwrap(), json!({"attempt": 2}));
+        journal.close().await.unwrap();
+    })
+    .await
+    .expect("transport replacement test timed out");
+}
+
+#[tokio::test]
+async fn journal_upgrades_v1_and_rejects_a_newer_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal.sqlite");
+    let journal = PendingOperationJournal::open(&path).await.unwrap();
+    let shared = journal.clone();
+    journal.close().await.unwrap();
+    assert!(matches!(
+        shared.get(Uuid::new_v4()).await,
+        Err(RemoteClientError::JournalClosed)
+    ));
+
+    let legacy = path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = rusqlite::Connection::open(legacy).unwrap();
+        db.execute_batch(
+            "ALTER TABLE pending_operations DROP COLUMN unconfirmed_receipt_json;
+             PRAGMA user_version = 1;
+             INSERT INTO pending_operations VALUES (
+                 'ffffffff-ffff-ffff-ffff-ffffffffffff', 'legacy-root', 'session',
+                 'probe', 'record', 'old-digest', '{}', 1, NULL, NULL, 10, 20
+             );",
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+    let journal = PendingOperationJournal::open(&path).await.unwrap();
+    let root: RootId = "legacy-root".parse().unwrap();
+    let [operation]: [_; 1] = journal
+        .unresolved(&root)
+        .await
+        .unwrap()
+        .try_into()
+        .ok()
+        .unwrap();
+    assert_eq!(operation.op_id, Uuid::max());
+    assert_eq!(operation.state, OperationState::Uncertain);
+    assert_eq!(operation.payload_json, "{}");
+    assert!(operation.unconfirmed_receipt_json.is_none());
+    journal.close().await.unwrap();
+
+    let newer = path.clone();
+    tokio::task::spawn_blocking(move || {
+        let db = rusqlite::Connection::open(newer).unwrap();
+        let version = db
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        db.pragma_update(None, "user_version", 3).unwrap();
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        PendingOperationJournal::open(path).await,
+        Err(RemoteClientError::UnsupportedJournalSchema {
+            found: 3,
+            supported: 2
+        })
+    ));
 }

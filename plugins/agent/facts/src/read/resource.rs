@@ -27,11 +27,14 @@ use maka_plugin_core::shell_result::RESOURCE_REF_PREFIX;
 const IMPORTED_TOOL_RESULT_PREFIX: &str = "maka://history/tool-result/";
 pub const SESSION_RESOURCE_PREFIX: &str = "maka://session/";
 const ROOT_RESOURCE_PREFIX: &str = "maka://root/";
-const SESSION_TOOL_RESULT_SEGMENT: &str = "/tool-results/";
-const SESSION_IMPORTED_TOOL_RESULT_SEGMENT: &str = "/imported-tool-results/";
-const SESSION_ATTACHMENT_SEGMENT: &str = "/attachments/";
+const SESSION_TOOL_RESULT_SEGMENT: &str = "tool-results/";
+const SESSION_IMPORTED_TOOL_RESULT_SEGMENT: &str = "imported-tool-results/";
+const SESSION_ATTACHMENT_SEGMENT: &str = "attachments/";
 const SESSION_THROUGH_QUERY_PREFIX: &str = "through=";
 const MAX_SAFE_THROUGH: u64 = (1 << 53) - 1;
+const QUALIFIED_SESSION_PATH: &str = "session/";
+const UNSUPPORTED_ROOT_RESOURCE: &str =
+    "Root-qualified resources must be a Session, Session tool result, or Session attachment";
 
 fn encode_imported_address(address: &HistoryRowAddress) -> Result<String, &'static str> {
     if !matches!(address, HistoryRowAddress::Imported { .. }) {
@@ -134,17 +137,18 @@ impl ResourceAddress {
                 .map(|address| Some(Self::ToolResult(address.event_id().to_owned())));
         }
         if let Some(rest) = path.strip_prefix(ROOT_RESOURCE_PREFIX) {
-            let (root_id, resource) = rest
-                .split_once("/session/")
-                .ok_or("Invalid Root-qualified Session resource")?;
+            let (root_id, resource) = rest.split_once('/').ok_or(UNSUPPORTED_ROOT_RESOURCE)?;
             entity_id(root_id).map_err(|_| "Invalid resource Root ID")?;
+            let resource = resource
+                .strip_prefix(QUALIFIED_SESSION_PATH)
+                .ok_or(UNSUPPORTED_ROOT_RESOURCE)?;
             return Ok(Some(Self::RootSession(QualifiedResourceAddress {
                 root_id: root_id.into(),
-                resource: Box::new(Self::parse_session(resource, u64::MAX)?),
+                resource: Box::new(Self::parse_session(resource, true)?),
             })));
         }
         if let Some(rest) = path.strip_prefix(SESSION_RESOURCE_PREFIX) {
-            return Self::parse_session(rest, MAX_SAFE_THROUGH).map(Some);
+            return Self::parse_session(rest, false).map(Some);
         }
         if let Some(id) = path.strip_prefix("session:") {
             entity_id(id)?;
@@ -177,59 +181,67 @@ impl ResourceAddress {
         Ok(None)
     }
 
-    fn parse_session(rest: &str, max_through: u64) -> Result<Self, &'static str> {
-        if let Some((session_id, event_id)) = rest.split_once(SESSION_TOOL_RESULT_SEGMENT) {
-            let event_id = event_id.strip_suffix('/').unwrap_or(event_id);
-            entity_id(session_id)?;
-            entity_id(event_id)?;
-            return Ok(Self::SessionToolResult {
-                session_id: session_id.into(),
-                event_id: event_id.into(),
-            });
-        }
-        if let Some((session_id, encoded)) = rest.split_once(SESSION_IMPORTED_TOOL_RESULT_SEGMENT) {
-            let encoded = encoded.strip_suffix('/').unwrap_or(encoded);
-            entity_id(session_id)?;
-            let address = decode_imported_address(encoded)?;
-            return Ok(Self::SessionImportedToolResult {
-                session_id: session_id.into(),
-                address,
-            });
-        }
-        if let Some((session_id, attachment_id)) = rest.split_once(SESSION_ATTACHMENT_SEGMENT) {
-            let attachment_id = attachment_id.strip_suffix('/').unwrap_or(attachment_id);
-            entity_id(session_id)?;
-            entity_id(attachment_id)?;
-            return Ok(Self::SessionAttachment {
-                session_id: session_id.into(),
-                attachment_id: attachment_id.into(),
-            });
-        }
-        if let Some((raw_id, query)) = rest.split_once('?') {
-            let id = raw_id.strip_suffix('/').unwrap_or(raw_id);
-            entity_id(id)?;
-            let Some(raw_through) = query.strip_prefix(SESSION_THROUGH_QUERY_PREFIX) else {
-                return Err("Invalid Session resource query; only ?through=<u64> is supported");
-            };
-            if raw_through.is_empty() || !raw_through.bytes().all(|b| b.is_ascii_digit()) {
-                return Err("Invalid Session resource through watermark");
+    fn parse_session(rest: &str, qualified: bool) -> Result<Self, &'static str> {
+        let (path, query) = match rest.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (rest, None),
+        };
+        let path = path.strip_suffix('/').unwrap_or(path);
+        if let Some((session_id, resource)) = path.split_once('/') {
+            if query.is_some() {
+                return Err("Only Session transcripts accept a through watermark");
             }
-            let through: u64 = raw_through
-                .parse()
-                .map_err(|_| "Invalid Session resource through watermark")?;
-            if through > max_through {
-                return Err("Invalid Session resource through watermark");
+            entity_id(session_id)?;
+            if let Some(event_id) = resource.strip_prefix(SESSION_TOOL_RESULT_SEGMENT) {
+                entity_id(event_id)?;
+                return Ok(Self::SessionToolResult {
+                    session_id: session_id.into(),
+                    event_id: event_id.into(),
+                });
             }
-            return Ok(Self::Session {
-                session_id: id.into(),
-                through: Some(through),
+            if let Some(attachment_id) = resource.strip_prefix(SESSION_ATTACHMENT_SEGMENT) {
+                entity_id(attachment_id)?;
+                return Ok(Self::SessionAttachment {
+                    session_id: session_id.into(),
+                    attachment_id: attachment_id.into(),
+                });
+            }
+            if !qualified
+                && let Some(encoded) = resource.strip_prefix(SESSION_IMPORTED_TOOL_RESULT_SEGMENT)
+            {
+                return Ok(Self::SessionImportedToolResult {
+                    session_id: session_id.into(),
+                    address: decode_imported_address(encoded)?,
+                });
+            }
+            return Err(if qualified {
+                UNSUPPORTED_ROOT_RESOURCE
+            } else {
+                "Unsupported Session resource"
             });
         }
-        let id = rest.strip_suffix('/').unwrap_or(rest);
-        entity_id(id)?;
+
+        entity_id(path)?;
+        let through = match query {
+            Some(query) => {
+                let Some(raw) = query.strip_prefix(SESSION_THROUGH_QUERY_PREFIX) else {
+                    return Err("Invalid Session resource query; only ?through=<u64> is supported");
+                };
+                let invalid = "Invalid Session resource through watermark";
+                if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(invalid);
+                }
+                let through = raw.parse().map_err(|_| invalid)?;
+                if !qualified && through > MAX_SAFE_THROUGH {
+                    return Err(invalid);
+                }
+                Some(through)
+            }
+            None => None,
+        };
         Ok(Self::Session {
-            session_id: id.into(),
-            through: None,
+            session_id: path.into(),
+            through,
         })
     }
 
@@ -279,7 +291,10 @@ impl ResourceAddress {
             }
             Self::ToolResult(id) => ToolResultAddress::event_path(id),
             Self::RootSession(address) => address.resource.format_session(
-                &format!("{ROOT_RESOURCE_PREFIX}{}/session/", address.root_id()),
+                &format!(
+                    "{ROOT_RESOURCE_PREFIX}{}/{QUALIFIED_SESSION_PATH}",
+                    address.root_id()
+                ),
                 u64::MAX,
             ),
             session => session.format_session(SESSION_RESOURCE_PREFIX, MAX_SAFE_THROUGH),
@@ -289,10 +304,16 @@ impl ResourceAddress {
     /// Format an unqualified Session resource with an explicit owning Root.
     pub fn format_qualified(&self, root_id: &str) -> Result<String, &'static str> {
         entity_id(root_id).map_err(|_| "Invalid resource Root ID")?;
-        self.format_session(
-            &format!("{ROOT_RESOURCE_PREFIX}{root_id}/session/"),
-            u64::MAX,
-        )
+        match self {
+            Self::Session { .. }
+            | Self::SessionToolResult { .. }
+            | Self::SessionAttachment { .. } => self.format_session(
+                &format!("{ROOT_RESOURCE_PREFIX}{root_id}/{QUALIFIED_SESSION_PATH}"),
+                u64::MAX,
+            ),
+            Self::RootSession(_) => Err("Session resource already has a Root"),
+            _ => Err(UNSUPPORTED_ROOT_RESOURCE),
+        }
     }
 
     fn format_session(&self, prefix: &str, max_through: u64) -> Result<String, &'static str> {
@@ -315,7 +336,7 @@ impl ResourceAddress {
                 entity_id(session_id)?;
                 entity_id(event_id)?;
                 Ok(format!(
-                    "{prefix}{session_id}{SESSION_TOOL_RESULT_SEGMENT}{event_id}"
+                    "{prefix}{session_id}/{SESSION_TOOL_RESULT_SEGMENT}{event_id}"
                 ))
             }
             Self::SessionImportedToolResult {
@@ -325,7 +346,7 @@ impl ResourceAddress {
                 entity_id(session_id)?;
                 let encoded = encode_imported_address(address)?;
                 Ok(format!(
-                    "{prefix}{session_id}{SESSION_IMPORTED_TOOL_RESULT_SEGMENT}{encoded}"
+                    "{prefix}{session_id}/{SESSION_IMPORTED_TOOL_RESULT_SEGMENT}{encoded}"
                 ))
             }
             Self::SessionAttachment {
@@ -335,7 +356,7 @@ impl ResourceAddress {
                 entity_id(session_id)?;
                 entity_id(attachment_id)?;
                 Ok(format!(
-                    "{prefix}{session_id}{SESSION_ATTACHMENT_SEGMENT}{attachment_id}"
+                    "{prefix}{session_id}/{SESSION_ATTACHMENT_SEGMENT}{attachment_id}"
                 ))
             }
             _ => Err("Root qualification requires an unqualified Session resource"),
@@ -351,7 +372,7 @@ mod tests {
     fn root_qualified_addresses_roundtrip_without_inferring_legacy_ownership() {
         for (suffix, id) in [
             ("ma_123", "ma_123"),
-            ("ma_123?through=42", "ma_123"),
+            ("ma_123?through=10", "ma_123"),
             ("ma_123/tool-results/evt_456", "evt_456"),
             ("ma_123/attachments/att_789", "att_789"),
         ] {
@@ -385,10 +406,19 @@ mod tests {
     #[test]
     fn rejects_malformed_root_paths() {
         for root in [
-            "", ".", "..", "../lab", "a/b", "a\\b", "%2e%2e", "a b", "a\n", "a\0", "é",
+            "", ".", "..", "../lab", "a/b", "a\\b", "%2e%2e", "%6cab", "a%2Fb", "a b", "a\n",
+            "a\0", "é",
         ] {
             assert!(
                 ResourceAddress::parse(&format!("maka://root/{root}/session/ma_123")).is_err(),
+                "{root:?}"
+            );
+            let address = ResourceAddress::parse("maka://session/ma_123")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                address.format_qualified(root),
+                Err("Invalid resource Root ID"),
                 "{root:?}"
             );
         }
@@ -401,6 +431,33 @@ mod tests {
         ] {
             assert!(ResourceAddress::parse(path).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn root_qualification_rejects_unsupported_resources() {
+        for path in [
+            "maka://root/lab/attachments/att",
+            "maka://root/lab/session/ma_123/imported-tool-results/event",
+        ] {
+            assert_eq!(ResourceAddress::parse(path), Err(UNSUPPORTED_ROOT_RESOURCE));
+        }
+        for address in [
+            ResourceAddress::Attachment("att".into()),
+            ResourceAddress::Task("task".into()),
+            ResourceAddress::ToolResult("evt".into()),
+        ] {
+            assert_eq!(
+                address.format_qualified("lab"),
+                Err(UNSUPPORTED_ROOT_RESOURCE)
+            );
+        }
+        let qualified = ResourceAddress::parse("maka://root/lab/session/ma_123")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            qualified.format_qualified("other"),
+            Err("Session resource already has a Root")
+        );
     }
 
     #[test]

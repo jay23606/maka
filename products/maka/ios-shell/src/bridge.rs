@@ -757,7 +757,10 @@ impl Bridge {
                 .mutation_progress
                 .remove(&progress.delivery_id);
         }
-        if let Err(RemoteClientError::MutationUncertain { reference, .. }) = &result
+        if let Err(
+            RemoteClientError::MutationUncertain { reference, .. }
+            | RemoteClientError::MutationCleanupUnconfirmed { reference, .. },
+        ) = &result
             && let Some(scope) = receipt_scope
         {
             self.register_uncertain(id, scope, reference.clone()).await;

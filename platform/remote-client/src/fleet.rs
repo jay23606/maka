@@ -20,7 +20,7 @@
 use crate::{
     Attachments, PendingOperationJournal, RemoteClientError, RemoteHostConnection, RootId,
     client::{PreparedRemoteMutation, mutation_reply_result},
-    journal::{JournalDispatch, OperationReceipt, OperationRequest},
+    journal::{JournalDispatch, OperationReceipt, OperationRequest, ReceiptSource},
 };
 use futures_util::future::BoxFuture;
 use serde_json::Value;
@@ -173,7 +173,7 @@ impl FleetRouter {
         method: &str,
         params: Value,
     ) -> Result<Value, RemoteClientError> {
-        let transport = self.get(root_id)?;
+        let transport = self.get(root_id);
         if op_id.is_nil() {
             return Err(RemoteClientError::Protocol(
                 "operation ID must not be nil".into(),
@@ -187,14 +187,43 @@ impl FleetRouter {
             method: method.to_owned(),
             params,
         };
-        let params = match self.journal.begin(request).await? {
+        let params = match self.journal.begin(request, transport.is_ok()).await? {
             JournalDispatch::Send(params) => params,
             JournalDispatch::Cached(receipt) => return receipt.into_result(),
+            JournalDispatch::Missing => {
+                return Err(RemoteClientError::UnknownRoot(root_id.clone()));
+            }
         };
+        self.dispatch_mutation(transport?.as_ref(), op_id, endpoint, method, params)
+            .await
+    }
+
+    async fn dispatch_mutation(
+        &self,
+        transport: &dyn RootTransport,
+        op_id: Uuid,
+        endpoint: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RemoteClientError> {
         let result = async {
-            let prepared = transport
+            let prepared = match transport
                 .prepare_mutation(op_id, endpoint, method, params)
-                .await?;
+                .await
+            {
+                Ok(prepared) => prepared,
+                Err(RemoteClientError::HostRejected(diagnostic)) => {
+                    return self
+                        .journal
+                        .record_receipt(
+                            op_id,
+                            OperationReceipt::Rejected(diagnostic),
+                            ReceiptSource::PrepareRejection,
+                        )
+                        .await;
+                }
+                Err(error) => return Err(error),
+            };
             if let Some(receipt) = self
                 .journal
                 .bind_reference(op_id, prepared.reference())
@@ -203,7 +232,9 @@ impl FleetRouter {
                 return Ok(receipt);
             }
             let receipt = OperationReceipt::from_result(prepared.confirm().await)?;
-            self.journal.settle(op_id, receipt).await
+            self.journal
+                .record_receipt(op_id, receipt, ReceiptSource::Host)
+                .await
         }
         .await;
         match result {
@@ -227,7 +258,6 @@ impl FleetRouter {
         op_id: Uuid,
         receipt_endpoint: &str,
     ) -> Result<Value, RemoteClientError> {
-        let transport = self.get(root_id)?;
         let operation = self
             .journal
             .get(op_id)
@@ -242,6 +272,7 @@ impl FleetRouter {
                 tokio::task::spawn_blocking(move || serde_json::from_str(&receipt)).await??;
             return receipt.into_result();
         }
+        let transport = self.get(root_id)?;
         if let Some(reference) = operation.reference_json {
             let reference: Value = serde_json::from_str(&reference)?;
             let reply = transport
@@ -251,16 +282,22 @@ impl FleetRouter {
                 return Err(RemoteClientError::OperationReferenceChanged(op_id));
             }
             if reply["receipt"]["kind"] != "not_recorded" {
-                let receipt = OperationReceipt::from_result(mutation_reply_result(reply, Ok(())))?;
-                return self.journal.settle(op_id, receipt).await?.into_result();
+                let receipt = OperationReceipt::from_result(mutation_reply_result(reply, None))?;
+                return self
+                    .journal
+                    .record_receipt(op_id, receipt, ReceiptSource::Host)
+                    .await?
+                    .into_result();
+            }
+            if operation.unconfirmed_receipt_json.is_some() {
+                return Err(RemoteClientError::OperationNeedsReconciliation(op_id));
             }
         }
         let payload = operation.payload_json;
         let params = tokio::task::spawn_blocking(move || serde_json::from_str(&payload)).await??;
-        self.call_idempotent(
-            root_id,
+        self.dispatch_mutation(
+            transport.as_ref(),
             op_id,
-            &operation.scope,
             &operation.endpoint,
             &operation.method,
             params,

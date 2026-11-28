@@ -49,6 +49,8 @@ pub struct PendingOperation {
     pub payload_json: String,
     pub state: OperationState,
     pub reference_json: Option<String>,
+    /// The Host recorded the business result and has yet to confirm cleanup.
+    pub unconfirmed_receipt_json: Option<String>,
     pub receipt_json: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -81,6 +83,7 @@ impl OperationRequest {
 pub(crate) enum JournalDispatch {
     Send(Value),
     Cached(OperationReceipt),
+    Missing,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -90,6 +93,10 @@ pub(crate) enum OperationReceipt {
     Rejected(String),
     Cleanup {
         diagnostic: String,
+        reference: Value,
+        result: Result<Value, String>,
+    },
+    CleanupUnconfirmed {
         reference: Value,
         result: Result<Value, String>,
     },
@@ -124,12 +131,29 @@ impl OperationReceipt {
                     result,
                 })
             }
+            Err(RemoteClientError::MutationCleanupUnconfirmed { reference, result }) => {
+                match *result {
+                    Ok(value) => Ok(Self::CleanupUnconfirmed {
+                        reference,
+                        result: Ok(value),
+                    }),
+                    Err(RemoteClientError::HostRejected(error)) => Ok(Self::CleanupUnconfirmed {
+                        reference,
+                        result: Err(error),
+                    }),
+                    Err(error) => Err(RemoteClientError::MutationCleanupUnconfirmed {
+                        reference,
+                        result: Box::new(Err(error)),
+                    }),
+                }
+            }
             Err(error) => Err(error),
         }
     }
 
     fn state(&self) -> OperationState {
         match self {
+            Self::CleanupUnconfirmed { .. } => OperationState::Uncertain,
             Self::Success(_) | Self::Cleanup { result: Ok(_), .. } => OperationState::Settled,
             Self::Rejected(_) | Self::Cleanup { result: Err(_), .. } => OperationState::Failed,
         }
@@ -148,6 +172,12 @@ impl OperationReceipt {
                 reference,
                 result: Box::new(result.map_err(RemoteClientError::HostRejected)),
             }),
+            Self::CleanupUnconfirmed { reference, result } => {
+                Err(RemoteClientError::MutationCleanupUnconfirmed {
+                    reference,
+                    result: Box::new(result.map_err(RemoteClientError::HostRejected)),
+                })
+            }
         }
     }
 }
@@ -156,10 +186,34 @@ impl OperationReceipt {
 /// journal. Database work runs on blocking threads and commits before sending.
 #[derive(Clone)]
 pub struct PendingOperationJournal {
-    connection: Arc<Mutex<Connection>>,
+    database: Arc<JournalDatabase>,
 }
 
-const SCHEMA: &str = "
+struct JournalDatabase(Mutex<Option<Connection>>);
+
+impl JournalDatabase {
+    fn with<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, RemoteClientError>,
+    ) -> Result<T, RemoteClientError> {
+        let connection = self.0.lock().unwrap();
+        f(connection
+            .as_ref()
+            .ok_or(RemoteClientError::JournalClosed)?)
+    }
+}
+
+impl Drop for JournalDatabase {
+    fn drop(&mut self) {
+        if let Some(connection) = self.0.get_mut().unwrap().take() {
+            // Implicit teardown can also happen after the Tokio runtime exits.
+            std::thread::spawn(move || drop(connection));
+        }
+    }
+}
+
+const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_V1: &str = "
     CREATE TABLE pending_operations (
         op_id TEXT PRIMARY KEY NOT NULL,
         root_id TEXT NOT NULL,
@@ -180,8 +234,15 @@ const SCHEMA: &str = "
     PRAGMA user_version = 1;
 ";
 
+const MIGRATE_V2: &str = "
+    ALTER TABLE pending_operations ADD COLUMN unconfirmed_receipt_json TEXT
+        CHECK (unconfirmed_receipt_json IS NULL OR state = 1);
+    PRAGMA user_version = 2;
+";
+
 const OPERATION_COLUMNS: &str = "op_id, root_id, scope, endpoint, method, request_digest,
-    payload_json, state, reference_json, receipt_json, created_at_ms, updated_at_ms";
+    payload_json, state, reference_json, receipt_json, created_at_ms, updated_at_ms,
+    unconfirmed_receipt_json";
 
 impl PendingOperationJournal {
     /// Open the journal at an explicit path in application-owned storage.
@@ -197,6 +258,9 @@ impl PendingOperationJournal {
             }
             file.open(&path)?;
             let mut connection = Connection::open(path)?;
+            // Check before changing the file's journal mode, then recheck under
+            // the write transaction in case another process migrated it.
+            check_schema(&connection)?;
             let mode: String =
                 connection.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
             if mode != "wal" {
@@ -206,41 +270,54 @@ impl PendingOperationJournal {
             }
             connection.pragma_update(None, "synchronous", "FULL")?;
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            match tx.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))? {
-                0 => tx.execute_batch(SCHEMA)?,
-                1 => {}
-                version => {
-                    return Err(RemoteClientError::Protocol(format!(
-                        "unsupported pending operation journal schema {version}"
-                    )));
-                }
+            let version = check_schema(&tx)?;
+            if version == 0 {
+                tx.execute_batch(SCHEMA_V1)?;
+            }
+            if version < 2 {
+                tx.execute_batch(MIGRATE_V2)?;
             }
             tx.commit()?;
             Ok(Self {
-                connection: Arc::new(Mutex::new(connection)),
+                database: Arc::new(JournalDatabase(Mutex::new(Some(connection)))),
             })
+        })
+        .await?
+    }
+
+    /// Close the database for this handle and its clones, awaiting SQLite teardown.
+    pub async fn close(self) -> Result<(), RemoteClientError> {
+        tokio::task::spawn_blocking(move || {
+            let mut connection = self.database.0.lock().unwrap();
+            if let Some(db) = connection.take() {
+                db.close().map_err(|(_, error)| error)?;
+            }
+            Ok(())
         })
         .await?
     }
 
     async fn run<T: Send + 'static>(
         &self,
-        f: impl FnOnce(&Mutex<Connection>) -> Result<T, RemoteClientError> + Send + 'static,
+        f: impl FnOnce(&JournalDatabase) -> Result<T, RemoteClientError> + Send + 'static,
     ) -> Result<T, RemoteClientError> {
-        let connection = Arc::clone(&self.connection);
-        tokio::task::spawn_blocking(move || f(&connection)).await?
+        let database = Arc::clone(&self.database);
+        tokio::task::spawn_blocking(move || f(&database)).await?
     }
 
     pub async fn get(&self, op_id: Uuid) -> Result<Option<PendingOperation>, RemoteClientError> {
-        self.run(move |db| {
-            let db = db.lock().unwrap();
-            Ok(db
-                .query_row(
-                    &format!("SELECT {OPERATION_COLUMNS} FROM pending_operations WHERE op_id = ?1"),
-                    [op_id.to_string()],
-                    decode_operation,
-                )
-                .optional()?)
+        self.run(move |database| {
+            database.with(|db| {
+                Ok(db
+                    .query_row(
+                        &format!(
+                            "SELECT {OPERATION_COLUMNS} FROM pending_operations WHERE op_id = ?1"
+                        ),
+                        [op_id.to_string()],
+                        decode_operation,
+                    )
+                    .optional()?)
+            })
         })
         .await
     }
@@ -251,15 +328,16 @@ impl PendingOperationJournal {
         root_id: &RootId,
     ) -> Result<Vec<PendingOperation>, RemoteClientError> {
         let root_id = root_id.clone();
-        self.run(move |db| {
-            let db = db.lock().unwrap();
-            let mut query = db.prepare_cached(&format!(
-                "SELECT {OPERATION_COLUMNS} FROM pending_operations
+        self.run(move |database| {
+            database.with(|db| {
+                let mut query = db.prepare_cached(&format!(
+                    "SELECT {OPERATION_COLUMNS} FROM pending_operations
                  WHERE root_id = ?1 AND state IN (0, 1) ORDER BY created_at_ms, op_id"
-            ))?;
-            Ok(query
-                .query_map([root_id.as_str()], decode_operation)?
-                .collect::<Result<_, _>>()?)
+                ))?;
+                Ok(query
+                    .query_map([root_id.as_str()], decode_operation)?
+                    .collect::<Result<_, _>>()?)
+            })
         })
         .await
     }
@@ -267,35 +345,53 @@ impl PendingOperationJournal {
     pub(crate) async fn begin(
         &self,
         mut request: OperationRequest,
+        allow_create: bool,
     ) -> Result<JournalDispatch, RemoteClientError> {
-        self.run(move |db| {
+        self.run(move |database| {
             // The digest must survive changes in JSON object insertion order.
             request.params.sort_all_objects();
             let payload_json = serde_json::to_string(&request.params)?;
             let digest = request.digest(&payload_json)?;
             let id = request.op_id.to_string();
-            let db = db.lock().unwrap();
-            db.execute(
-                "INSERT INTO pending_operations
-                 (op_id, root_id, scope, endpoint, method, request_digest, payload_json, state, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0,
-                         CAST(unixepoch('subsec') * 1000 AS INTEGER), CAST(unixepoch('subsec') * 1000 AS INTEGER))
-                 ON CONFLICT(op_id) DO NOTHING",
-                params![id, request.root_id.as_str(), request.scope, request.endpoint, request.method, digest, payload_json],
-            )?;
-            let (stored_digest, receipt): (String, Option<String>) = db.query_row(
-                "SELECT request_digest, receipt_json FROM pending_operations WHERE op_id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            drop(db);
-            if stored_digest != digest {
+            if allow_create && database.with(|db| {
+                Ok(db.execute(
+                    "INSERT INTO pending_operations
+                     (op_id, root_id, scope, endpoint, method, request_digest, payload_json, state, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0,
+                             CAST(unixepoch('subsec') * 1000 AS INTEGER), CAST(unixepoch('subsec') * 1000 AS INTEGER))
+                     ON CONFLICT(op_id) DO NOTHING",
+                    params![id, request.root_id.as_str(), request.scope, request.endpoint, request.method, digest, payload_json],
+                )? == 1)
+            })? {
+                return Ok(JournalDispatch::Send(request.params));
+            }
+            let Some((root_id, stored_digest, state, receipt)) = database.with(|db| {
+                Ok(db.query_row(
+                    "SELECT root_id, request_digest, state, receipt_json FROM pending_operations WHERE op_id = ?1",
+                    [id],
+                    |row| Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        decode_state(row, 2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    )),
+                ).optional()?)
+            })? else {
+                return Ok(JournalDispatch::Missing);
+            };
+            if root_id != request.root_id.as_str() || stored_digest != digest {
                 return Err(RemoteClientError::OperationConflict(request.op_id));
             }
-            Ok(match decode_receipt(receipt)? {
-                Some(receipt) => JournalDispatch::Cached(receipt),
-                None => JournalDispatch::Send(request.params),
-            })
+            match state {
+                OperationState::Pending => Err(RemoteClientError::OperationInProgress(request.op_id)),
+                OperationState::Uncertain => Err(RemoteClientError::OperationNeedsReconciliation(request.op_id)),
+                OperationState::Settled | OperationState::Failed => {
+                    let receipt = receipt.ok_or_else(|| {
+                        rusqlite::Error::InvalidColumnType(3, "receipt_json".into(), Type::Null)
+                    })?;
+                    Ok(JournalDispatch::Cached(serde_json::from_str(&receipt)?))
+                }
+            }
         }).await
     }
 
@@ -307,55 +403,73 @@ impl PendingOperationJournal {
         let mut reference = reference.clone();
         reference.sort_all_objects();
         let reference = serde_json::to_string(&reference)?;
-        self.run(move |db| {
+        self.run(move |database| {
             let id = op_id.to_string();
-            let db = db.lock().unwrap();
-            db.execute(
-                "UPDATE pending_operations SET reference_json = ?2,
-                 updated_at_ms = MAX(updated_at_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER))
-                 WHERE op_id = ?1 AND reference_json IS NULL AND receipt_json IS NULL",
-                params![id, reference],
-            )?;
-            let (stored_reference, receipt): (Option<String>, Option<String>) = db.query_row(
-                "SELECT reference_json, receipt_json FROM pending_operations WHERE op_id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            drop(db);
+            let (stored_reference, receipt, cleanup_pending): (
+                Option<String>,
+                Option<String>,
+                bool,
+            ) = database.with(|db| {
+                db.execute(
+                    "UPDATE pending_operations SET reference_json = ?2,
+                     updated_at_ms = MAX(updated_at_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER))
+                     WHERE op_id = ?1 AND reference_json IS NULL AND receipt_json IS NULL",
+                    params![id, reference],
+                )?;
+                Ok(db.query_row(
+                    "SELECT reference_json, receipt_json, unconfirmed_receipt_json IS NOT NULL
+                     FROM pending_operations WHERE op_id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?)
+            })?;
             if receipt.is_none() && stored_reference.as_deref() != Some(&reference) {
                 return Err(RemoteClientError::OperationReferenceChanged(op_id));
+            }
+            if cleanup_pending {
+                return Err(RemoteClientError::OperationNeedsReconciliation(op_id));
             }
             decode_receipt(receipt)
         })
         .await
     }
 
-    pub(crate) async fn settle(
+    pub(crate) async fn record_receipt(
         &self,
         op_id: Uuid,
         receipt: OperationReceipt,
+        source: ReceiptSource,
     ) -> Result<OperationReceipt, RemoteClientError> {
-        self.run(move |db| {
+        self.run(move |database| {
             let state = receipt.state() as i64;
             let receipt_json = serde_json::to_string(&receipt)?;
             let id = op_id.to_string();
-            let db = db.lock().unwrap();
-            if db.execute(
-                "UPDATE pending_operations SET state = ?2, receipt_json = ?3,
-                 updated_at_ms = MAX(updated_at_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER))
-                 WHERE op_id = ?1 AND receipt_json IS NULL",
-                params![id, state, receipt_json],
-            )? == 1
-            {
+            let updated = database.with(|db| {
+                Ok(db.execute(
+                    "UPDATE pending_operations SET state = ?2,
+                     receipt_json = CASE WHEN ?2 IN (2, 3) THEN ?3 END,
+                     unconfirmed_receipt_json = CASE WHEN ?2 = 1 THEN ?3 END,
+                     updated_at_ms = MAX(updated_at_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER))
+                     WHERE op_id = ?1 AND receipt_json IS NULL
+                       AND (NOT ?4 OR reference_json IS NULL)",
+                    params![
+                        id,
+                        state,
+                        receipt_json,
+                        source == ReceiptSource::PrepareRejection
+                    ],
+                )? == 1)
+            })?;
+            if updated && state != OperationState::Uncertain as i64 {
                 return Ok(receipt);
             }
-            let stored: String = db.query_row(
-                "SELECT receipt_json FROM pending_operations WHERE op_id = ?1",
-                [id],
-                |row| row.get(0),
-            )?;
-            drop(db);
-            Ok(serde_json::from_str(&stored)?)
+            // A later terminal receipt supersedes a provisional cleanup observation.
+            let stored = database.with(|db| read_receipt(db, &id))?;
+            match decode_receipt(stored)? {
+                Some(receipt) => Ok(receipt),
+                None if updated => Ok(receipt),
+                None => Err(RemoteClientError::OperationNeedsReconciliation(op_id)),
+            }
         })
         .await
     }
@@ -364,25 +478,46 @@ impl PendingOperationJournal {
         &self,
         op_id: Uuid,
     ) -> Result<Option<OperationReceipt>, RemoteClientError> {
-        self.run(move |db| {
+        self.run(move |database| {
             let id = op_id.to_string();
-            let db = db.lock().unwrap();
-            db.execute(
-                "UPDATE pending_operations SET state = 1,
-                 updated_at_ms = MAX(updated_at_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER))
-                 WHERE op_id = ?1 AND receipt_json IS NULL",
-                [&id],
-            )?;
-            let receipt = db.query_row(
-                "SELECT receipt_json FROM pending_operations WHERE op_id = ?1",
-                [id],
-                |row| row.get(0),
-            )?;
-            drop(db);
+            let receipt = database.with(|db| {
+                db.execute(
+                    "UPDATE pending_operations SET state = 1,
+                     updated_at_ms = MAX(updated_at_ms, CAST(unixepoch('subsec') * 1000 AS INTEGER))
+                     WHERE op_id = ?1 AND receipt_json IS NULL",
+                    [&id],
+                )?;
+                read_receipt(db, &id)
+            })?;
             decode_receipt(receipt)
         })
         .await
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReceiptSource {
+    PrepareRejection,
+    Host,
+}
+
+fn read_receipt(db: &Connection, id: &str) -> Result<Option<String>, RemoteClientError> {
+    Ok(db.query_row(
+        "SELECT receipt_json FROM pending_operations WHERE op_id = ?1",
+        [id],
+        |row| row.get(0),
+    )?)
+}
+
+fn check_schema(db: &Connection) -> Result<i64, RemoteClientError> {
+    let found = db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?;
+    if !(0..=SCHEMA_VERSION).contains(&found) {
+        return Err(RemoteClientError::UnsupportedJournalSchema {
+            found,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    Ok(found)
 }
 
 fn decode_receipt(receipt: Option<String>) -> Result<Option<OperationReceipt>, RemoteClientError> {
@@ -402,13 +537,6 @@ fn decode_operation(row: &Row<'_>) -> rusqlite::Result<PendingOperation> {
         })
     }
 
-    let state = match row.get::<_, i64>(7)? {
-        0 => OperationState::Pending,
-        1 => OperationState::Uncertain,
-        2 => OperationState::Settled,
-        3 => OperationState::Failed,
-        state => return Err(rusqlite::Error::IntegralValueOutOfRange(7, state)),
-    };
     Ok(PendingOperation {
         op_id: identity(row, 0)?,
         root_id: identity(row, 1)?,
@@ -417,10 +545,21 @@ fn decode_operation(row: &Row<'_>) -> rusqlite::Result<PendingOperation> {
         method: row.get(4)?,
         request_digest: row.get(5)?,
         payload_json: row.get(6)?,
-        state,
+        state: decode_state(row, 7)?,
+        unconfirmed_receipt_json: row.get(12)?,
         reference_json: row.get(8)?,
         receipt_json: row.get(9)?,
         created_at_ms: row.get(10)?,
         updated_at_ms: row.get(11)?,
     })
+}
+
+fn decode_state(row: &Row<'_>, column: usize) -> rusqlite::Result<OperationState> {
+    match row.get::<_, i64>(column)? {
+        0 => Ok(OperationState::Pending),
+        1 => Ok(OperationState::Uncertain),
+        2 => Ok(OperationState::Settled),
+        3 => Ok(OperationState::Failed),
+        state => Err(rusqlite::Error::IntegralValueOutOfRange(column, state)),
+    }
 }

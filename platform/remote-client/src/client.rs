@@ -69,6 +69,10 @@ pub enum RemoteClientError {
     UnknownRoot(RootId),
     #[error("operation '{0}' already identifies a different request")]
     OperationConflict(Uuid),
+    #[error("operation '{0}' is pending; reconcile it if the original call was interrupted")]
+    OperationInProgress(Uuid),
+    #[error("operation '{0}' requires reconciliation")]
+    OperationNeedsReconciliation(Uuid),
     #[error("operation '{0}' has a different Host reference")]
     OperationReferenceChanged(Uuid),
     #[error("unknown operation '{op_id}' for Root '{root_id}'")]
@@ -77,6 +81,10 @@ pub enum RemoteClientError {
     Journal(#[from] rusqlite::Error),
     #[error("pending operation journal task failed: {0}")]
     JournalTask(#[from] tokio::task::JoinError),
+    #[error("pending operation journal is closed")]
+    JournalClosed,
+    #[error("unsupported pending operation journal schema {found}; expected at most {supported}")]
+    UnsupportedJournalSchema { found: i64, supported: i64 },
     #[error("Host protocol violation: {0}")]
     Protocol(String),
     #[error("Host rejected call or control request: {0}")]
@@ -92,6 +100,11 @@ pub enum RemoteClientError {
         diagnostic: String,
         reference: Value,
         /// A recorded result, independent of post-mutation cleanup.
+        result: Box<Result<Value, RemoteClientError>>,
+    },
+    #[error("Host recorded the mutation result but cleanup is unconfirmed")]
+    MutationCleanupUnconfirmed {
+        reference: Value,
         result: Box<Result<Value, RemoteClientError>>,
     },
     #[error("Host mutation result was not acknowledged: {cause}")]
@@ -886,12 +899,12 @@ async fn confirm_mutation<S: AsyncRead + AsyncWrite + Unpin, F: Future<Output = 
         }
         _ => unreachable!("only terminal replies exit the mutation wait"),
     };
-    mutation_reply_result(reply, cleanup)
+    mutation_reply_result(reply, Some(cleanup))
 }
 
 pub(crate) fn mutation_reply_result(
     reply: Value,
-    cleanup: Result<(), String>,
+    completion_cleanup: Option<Result<(), String>>,
 ) -> Result<Value, RemoteClientError> {
     let receipt = &reply["receipt"];
     let unknown = match receipt["kind"].as_str() {
@@ -918,7 +931,8 @@ pub(crate) fn mutation_reply_result(
             ))),
         });
     }
-    let cleanup = cleanup.err().or_else(|| {
+    let completion_confirmed = matches!(completion_cleanup, Some(Ok(())));
+    let cleanup = completion_cleanup.and_then(Result::err).or_else(|| {
         let receipt_cleanup = &receipt["cleanup"];
         (receipt_cleanup["kind"] == "failed").then(|| {
             receipt_cleanup["diagnostic"]
@@ -935,7 +949,21 @@ pub(crate) fn mutation_reply_result(
             result: Box::new(extract_mutation_value(reply)),
         });
     }
-    extract_mutation_value(reply)
+    match receipt["cleanup"]["kind"].as_str() {
+        Some("confirmed") => extract_mutation_value(reply),
+        // Only the original RPC has a separate cleanup acknowledgement.
+        None if completion_confirmed => extract_mutation_value(reply),
+        Some("unconfirmed") => Err(RemoteClientError::MutationCleanupUnconfirmed {
+            reference: reply["reference"].clone(),
+            result: Box::new(extract_mutation_value(reply)),
+        }),
+        kind => Err(RemoteClientError::MutationUncertain {
+            reference: reply["reference"].clone(),
+            cause: Box::new(RemoteClientError::Protocol(format!(
+                "unexpected mutation cleanup kind: {kind:?}"
+            ))),
+        }),
+    }
 }
 
 fn extract_mutation_value(reply: Value) -> Result<Value, RemoteClientError> {

@@ -78,6 +78,7 @@ fn probe_secret() -> String {
 struct Probe {
     root_id: String,
     commits: Arc<AtomicUsize>,
+    cleanup_gate: Option<Arc<fleet::CleanupGate>>,
 }
 
 impl Handler for Probe {
@@ -94,9 +95,13 @@ impl Handler for Probe {
         }
         if method == "record" {
             let commits = Arc::clone(&self.commits);
+            let cleanup_gate = self.cleanup_gate.clone();
             return Box::pin(async move {
                 if input["reject"] == true {
                     return Err("fixture rejected mutation".into());
+                }
+                if let Some(gate) = cleanup_gate {
+                    gate.hold(&context)?;
                 }
                 let count = commits.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok(json!({"recorded": input, "count": count}).into())
@@ -132,6 +137,12 @@ impl Handler for Probe {
 }
 
 async fn logs_host() -> (tempfile::TempDir, Arc<Host>) {
+    logs_host_with_cleanup(None).await
+}
+
+async fn logs_host_with_cleanup(
+    cleanup_gate: Option<Arc<fleet::CleanupGate>>,
+) -> (tempfile::TempDir, Arc<Host>) {
     let dir = tempfile::tempdir().unwrap();
     private_directory(dir.path()).unwrap();
     let root = Arc::new(
@@ -203,6 +214,7 @@ async fn logs_host() -> (tempfile::TempDir, Arc<Host>) {
             Arc::new(move |_, _| {
                 let contract = probe_contract.clone();
                 let root_id = root_id.clone();
+                let cleanup_gate = cleanup_gate.clone();
                 Box::pin(async move {
                     NativeActivation {
                         exports: Ok(BTreeMap::from([(
@@ -212,6 +224,7 @@ async fn logs_host() -> (tempfile::TempDir, Arc<Host>) {
                                 value: Arc::new(Probe {
                                     root_id,
                                     commits: Arc::new(AtomicUsize::new(0)),
+                                    cleanup_gate,
                                 }) as Arc<dyn Handler>,
                             },
                         )])),

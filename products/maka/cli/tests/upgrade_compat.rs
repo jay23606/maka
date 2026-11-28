@@ -1693,7 +1693,8 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
     let journal = PendingOperationJournal::open(capsule_dir.join("operations.sqlite"))
         .await
         .unwrap();
-    record_offline_operation(journal, Uuid::from_u128(1)).await;
+    record_offline_operation(journal.clone(), Uuid::from_u128(1)).await;
+    journal.close().await.unwrap();
     fs::write(
         capsule_dir.join("capsule-manifest.json"),
         serde_json::to_string_pretty(&manifest).unwrap(),
@@ -1810,6 +1811,7 @@ async fn verify_client_journal_upgrade(capsule_dir: &Path, work_dir: &Path) {
             .expect("one unsettled operation in the capsule");
         assert_eq!(operation.op_id, id);
         assert_eq!(operation.state, OperationState::Uncertain);
+        assert!(operation.unconfirmed_receipt_json.is_none());
         assert_eq!(
             operation.payload_json,
             r#"{"message":"retain this intent"}"#
@@ -1821,6 +1823,7 @@ async fn verify_client_journal_upgrade(capsule_dir: &Path, work_dir: &Path) {
         journal.get(next).await.unwrap().unwrap().state,
         OperationState::Uncertain
     );
+    journal.close().await.unwrap();
 }
 
 async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
