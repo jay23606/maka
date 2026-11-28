@@ -33,11 +33,13 @@ use sha2::{Digest, Sha256};
 use std::{
     fmt,
     path::Path,
-    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::Mutex;
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 use uuid::Uuid;
 
 const ONLINE_FOR_MS: u64 = 90_000;
@@ -47,13 +49,10 @@ const MIGRATIONS: &[Migration] = &[Migration::sql(
     include_str!("../../migrations/0001_directory.sql"),
 )];
 
-#[derive(Clone)]
-pub(super) struct Store(Arc<Mutex<Database>>);
+type TransactionWork = Box<dyn FnOnce(&mut Connection) + Send>;
 
-struct Database {
-    connection: Connection,
-    _lease: FileLease,
-}
+#[derive(Clone)]
+pub(super) struct Store(mpsc::Sender<TransactionWork>);
 
 #[derive(Debug)]
 pub(super) enum Error {
@@ -61,6 +60,7 @@ pub(super) enum Error {
     Forbidden,
     Conflict(&'static str),
     Invalid(&'static str),
+    Unavailable(&'static str),
     Internal(Box<dyn std::error::Error + Send + Sync>),
 }
 
@@ -69,7 +69,9 @@ impl fmt::Display for Error {
         match self {
             Self::Unauthorized => f.write_str("invalid or expired Bearer token"),
             Self::Forbidden => f.write_str("credential does not grant this operation"),
-            Self::Conflict(reason) | Self::Invalid(reason) => f.write_str(reason),
+            Self::Conflict(reason) | Self::Invalid(reason) | Self::Unavailable(reason) => {
+                f.write_str(reason)
+            }
             Self::Internal(_) => f.write_str("directory operation failed"),
         }
     }
@@ -136,15 +138,20 @@ impl Store {
     pub(super) async fn open(
         state_dir: &Path,
         admin_token: Option<String>,
-    ) -> Result<(Self, Option<String>)> {
+    ) -> Result<(Self, JoinHandle<Result<()>>, Option<String>)> {
         let directory = state_dir.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let lease = FileLease::acquire(&directory.join("server.lock"))?;
+        let (jobs, mut work) = mpsc::channel::<TransactionWork>(1);
+        let (ready, started) = oneshot::channel();
+        // The blocking worker owns the connection and lease through SQLite close.
+        let worker = tokio::task::spawn_blocking(move || {
+            let _lease = FileLease::acquire(&directory.join("server.lock"))?;
             let mut db = Connection::open(directory.join("server.sqlite"))?;
             db.pragma_update(None, "journal_mode", "WAL")?;
             let tx = db.transaction_with_behavior(Immediate)?;
             run(&tx, MIGRATIONS)?;
-            let initialized = tx.query_row("SELECT EXISTS(SELECT 1 FROM meta)", [], |row| row.get::<_, bool>(0))?;
+            let initialized = tx.query_row("SELECT EXISTS(SELECT 1 FROM meta)", [], |row| {
+                row.get::<_, bool>(0)
+            })?;
             let (token, generated) = match (admin_token, initialized) {
                 (Some(token), _) => (Some(token), false),
                 (None, false) => (Some(random_token("admin")), true),
@@ -158,30 +165,44 @@ impl Store {
                 )?;
             }
             tx.commit()?;
-            Ok((Self(Arc::new(Mutex::new(Database { connection: db, _lease: lease }))), token.filter(|_| generated)))
-        })
-        .await?
-    }
-
-    pub(super) async fn drain(&self) {
-        // A cancelled HTTP request may still own its accepted SQLite transaction.
-        drop(self.0.lock().await);
+            if ready.send(token.filter(|_| generated)).is_ok() {
+                while let Some(job) = work.blocking_recv() {
+                    job(&mut db);
+                }
+            }
+            db.close().map_err(|(_, error)| error)?;
+            Ok(())
+        });
+        match started.await {
+            Ok(token) => Ok((Self(jobs), worker, token)),
+            Err(error) => {
+                worker.await??;
+                Err(error.into())
+            }
+        }
     }
 
     pub(super) async fn transaction<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Transaction<'_>, u64) -> DbResult<T> + Send + 'static,
     ) -> DbResult<T> {
-        let mut db = self.0.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || {
-            let tx = db.connection.transaction()?;
-            let now = now_ms().map_err(Error::Internal)?;
-            let output = work(&tx, now)?;
-            tx.commit()?;
-            Ok(output)
-        })
-        .await
-        .map_err(|error| Error::Internal(error.into()))?
+        let (reply, received) = oneshot::channel();
+        self.0
+            .send(Box::new(move |db| {
+                let result = (|| {
+                    let tx = db.transaction()?;
+                    let now = now_ms().map_err(Error::Internal)?;
+                    let output = work(&tx, now)?;
+                    tx.commit()?;
+                    Ok(output)
+                })();
+                let _ = reply.send(result);
+            }))
+            .await
+            .map_err(|_| Error::Internal("directory worker stopped".into()))?;
+        received
+            .await
+            .map_err(|error| Error::Internal(error.into()))?
     }
 }
 
@@ -270,7 +291,12 @@ pub(super) fn invite(
     Ok((token, expires))
 }
 
-fn consume(db: &Connection, token: TokenHash, role: InviteRole, now: u64) -> DbResult<DeviceRole> {
+fn consume_invite(
+    db: &Connection,
+    token: TokenHash,
+    role: InviteRole,
+    now: u64,
+) -> DbResult<DeviceRole> {
     let control: bool = db
         .query_row(
             "UPDATE join_tokens SET used_count = used_count + 1
@@ -319,7 +345,7 @@ pub(super) fn join_host(
             return Ok(());
         }
     }
-    consume(db, invite, InviteRole::Host, now)?;
+    consume_invite(db, invite, InviteRole::Host, now)?;
     let revision = advance(db)?;
     db.execute(
         "INSERT INTO hosts (root_id, peer_id, token_hash, display_name, relay_urls_json, capabilities_json, joined_at_ms, revision)
@@ -337,6 +363,8 @@ pub(super) fn heartbeat(
     token: TokenHash,
     request: HeartbeatRequest,
     now: u64,
+    relay_urls: Vec<RelayEndpoint>,
+    relay_auth_token: Option<String>,
 ) -> DbResult<Heartbeat> {
     let routes = serde_json::to_string(&request.relay_urls)?;
     let caps = serde_json::to_string(&request.capabilities)?;
@@ -369,6 +397,8 @@ pub(super) fn heartbeat(
         directory_revision,
         authorized_devices,
         revoked_peers,
+        relay_urls,
+        relay_auth_token,
     })
 }
 
@@ -395,7 +425,7 @@ pub(super) fn join_device(
             return Ok(());
         }
     }
-    let role = consume(db, invite, InviteRole::Device, now)?;
+    let role = consume_invite(db, invite, InviteRole::Device, now)?;
     let revision = advance(db)?;
     db.execute(
         "INSERT INTO devices (peer_id, display_name, role, token_hash, joined_at_ms, revision)

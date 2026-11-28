@@ -66,6 +66,8 @@ impl RelayTls {
         sans: Vec<String>,
     ) -> Result<Self> {
         use serde::{Deserialize, Serialize};
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
         use std::{
             fs,
             io::{self, Write},
@@ -79,8 +81,18 @@ impl RelayTls {
             key_der: String,
         }
 
-        let load = |bytes: &[u8], sans: &[String]| -> Result<Self> {
-            let stored: Stored = serde_json::from_slice(bytes)?;
+        let load = |path: &std::path::Path,
+                    metadata: fs::Metadata,
+                    sans: &[String]|
+         -> Result<Self> {
+            if !metadata.is_file() {
+                return Err("server-tls.json must be a regular file".into());
+            }
+            #[cfg(unix)]
+            if metadata.permissions().mode() & 0o077 != 0 {
+                return Err("server-tls.json contains a private key and must be accessible only to the owner".into());
+            }
+            let stored: Stored = serde_json::from_slice(&fs::read(path)?)?;
             if stored.sans != sans {
                 return Err("the requested TLS SANs differ from server-tls.json".into());
             }
@@ -92,8 +104,8 @@ impl RelayTls {
         tokio::task::spawn_blocking(move || {
             let state_dir = maka_event_log::root::prepare_directory(&state_dir)?;
             let path = state_dir.join("server-tls.json");
-            match fs::read(&path) {
-                Ok(bytes) => return load(&bytes, &sans),
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) => return load(&path, metadata, &sans),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
@@ -103,6 +115,16 @@ impl RelayTls {
                 cert_der: hex::encode(credentials.certificate_der()),
                 key_der: hex::encode(credentials.key.secret_der()),
             };
+            #[cfg(unix)]
+            let mut file = {
+                let private = fs::Permissions::from_mode(0o600);
+                let file = tempfile::Builder::new()
+                    .permissions(private.clone())
+                    .tempfile_in(&state_dir)?;
+                file.as_file().set_permissions(private)?;
+                file
+            };
+            #[cfg(not(unix))]
             let mut file = tempfile::NamedTempFile::new_in(&state_dir)?;
             file.write_all(&serde_json::to_vec(&stored)?)?;
             file.as_file().sync_all()?;
@@ -113,7 +135,7 @@ impl RelayTls {
                     Ok(credentials)
                 }
                 Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                    load(&fs::read(path)?, &stored.sans)
+                    load(&path, fs::symlink_metadata(&path)?, &stored.sans)
                 }
                 Err(error) => Err(error.into()),
             }

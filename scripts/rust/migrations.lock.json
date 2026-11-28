@@ -305,6 +305,10 @@
       "plugins/settings/store/migrations/0006_host_remote_transport.sql": {
         "version": 6,
         "sha384": "6fdcab10a6ca4165160470ce05f92ade2703fdb6df2cf13fd254bd1caf7ae24db1b7cbee215ed0f6b7a7b8b20933bf49"
+      },
+      "plugins/settings/store/migrations/0007_host_peer_local_revocations.sql": {
+        "version": 7,
+        "sha384": "13b91b0617e8c1cfe4b81cfb424c3a339bea4f0cb0fa5c6a8fca366384c5e581e36d9c5f716f16afb5dd6fa0f653c642"
       }
     },
     "deployment": {

@@ -119,11 +119,15 @@ pub(super) async fn run(
 ) -> Result<(), maka_host_runtime::HostError> {
     let cancellation = CancellationToken::new();
     let _signals = super::signals::watch(cancellation.clone())?;
-    let owner = open_owner(path, expected_root).await?;
+    let mut owner = open_owner(path, expected_root).await?;
     if expected_root.is_none() {
-        let logs = maka_host_runtime::logs::Source::from_owner(&owner)?;
-        eprintln!("Host diagnostics: {}", logs.path().display());
-        crate::logging::capture(logs.open_capture()?)?;
+        owner = tokio::task::spawn_blocking(move || -> Result<_, HostError> {
+            let logs = maka_host_runtime::logs::Source::from_owner(&owner)?;
+            eprintln!("Host diagnostics: {}", logs.path().display());
+            crate::logging::capture(logs.open_capture()?)?;
+            Ok(owner)
+        })
+        .await??;
     }
     run_owned(owner, websocket, expected_root, remote, cancellation).await
 }
@@ -132,33 +136,37 @@ pub(super) async fn open_owner(
     path: &Path,
     expected_root: Option<&str>,
 ) -> Result<RootOwner, HostError> {
-    let namespaces = RootNamespaces::for_current_account()?;
-    let owner = if path.join(ROOT_MARKER).exists() {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-        loop {
-            match RootOwner::open(path, &namespaces) {
-                Ok(owner) => break owner,
-                Err(error)
-                    if expected_root.is_some()
-                        && error.kind() == std::io::ErrorKind::WouldBlock
-                        && tokio::time::Instant::now() < deadline =>
-                {
-                    // launchd can start the job while its registrar still
-                    // holds Root. Admission happens only after acquisition.
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let namespaces = tokio::task::spawn_blocking(RootNamespaces::for_current_account).await??;
+    let already_installed = expected_root.is_some();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let owner = loop {
+        let path = path.to_owned();
+        let namespaces = namespaces.clone();
+        let attempt = tokio::task::spawn_blocking(move || {
+            if already_installed || path.join(ROOT_MARKER).exists() {
+                RootOwner::open(&path, &namespaces)
+            } else {
+                let _launch = crate::deployment::acquire_launch_lock(&path, &namespaces)?;
+                if path.join(ROOT_MARKER).exists() {
+                    RootOwner::open(&path, &namespaces)
+                } else {
+                    RootOwner::create(&path, &namespaces)
                 }
-                Err(error) => return Err(error.into()),
             }
+        })
+        .await?;
+        match attempt {
+            Ok(owner) => break owner,
+            Err(error)
+                if already_installed
+                    && error.kind() == std::io::ErrorKind::WouldBlock
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                // launchd can start the job while the registrar still owns the Root.
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(error) => return Err(error.into()),
         }
-    } else if expected_root.is_none() {
-        let _launch = crate::deployment::acquire_launch_lock(path, &namespaces)?;
-        if path.join(ROOT_MARKER).exists() {
-            RootOwner::open(path, &namespaces)?
-        } else {
-            RootOwner::create(path, &namespaces)?
-        }
-    } else {
-        return Err("service State Root must already be installed".into());
     };
     if expected_root.is_some_and(|expected| expected != owner.root_id()) {
         return Err("service State Root identity changed".into());
@@ -173,21 +181,13 @@ pub(super) async fn run_owned(
     remote: Option<Remote>,
     cancellation: CancellationToken,
 ) -> Result<(), HostError> {
-    let remote = match crate::server::Membership::load(owner.canonical_path().to_owned()).await {
-        Ok(None) => remote.map_or(
-            Routing::Background(BackgroundRouting::Saved),
-            Routing::Override,
-        ),
-        Ok(Some(membership)) => {
-            if remote.is_some() {
-                return Err("this State Root uses Maka Server relay settings; omit --relay".into());
-            }
-            Routing::Background(BackgroundRouting::Joined(membership))
+    let background = BackgroundRouting::load(owner.canonical_path()).await;
+    let routing = match (remote, background) {
+        (Some(remote), BackgroundRouting::Saved) => Routing::Override(remote),
+        (Some(_), BackgroundRouting::Joined(_)) => {
+            return Err("this State Root uses Maka Server relay settings; omit --relay".into());
         }
-        Err(error) => {
-            log::warn!("could not read Maka Server membership: {error}");
-            Routing::Background(BackgroundRouting::InvalidMembership)
-        }
+        (_, background) => Routing::Background(background),
     };
     let deployment = crate::deployment::admit(&owner, crate::deployment::Mode::Supervised).await?;
     if expected_root.is_some() && deployment.is_none() {
@@ -219,7 +219,7 @@ pub(super) async fn run_owned(
         None,
     )
     .await?;
-    serve_product(host, websocket, remote, cancellation).await
+    serve_product(host, websocket, routing, cancellation).await
 }
 enum Routing {
     Override(Remote),
@@ -230,6 +230,19 @@ enum BackgroundRouting {
     Saved,
     Joined(crate::server::Membership),
     InvalidMembership,
+}
+
+impl BackgroundRouting {
+    async fn load(root: &Path) -> Self {
+        match crate::server::Membership::load(root.to_owned()).await {
+            Ok(None) => Self::Saved,
+            Ok(Some(membership)) => Self::Joined(membership),
+            Err(error) => {
+                log::warn!("could not read Maka Server membership: {error}");
+                Self::InvalidMembership
+            }
+        }
+    }
 }
 
 async fn serve_product(
@@ -343,14 +356,8 @@ pub(super) async fn listen(
     host: Arc<Host>,
     cancellation: CancellationToken,
 ) -> Result<(), HostError> {
-    listen_with_routing(
-        endpoint,
-        websocket,
-        host,
-        cancellation,
-        BackgroundRouting::Saved,
-    )
-    .await
+    let routing = BackgroundRouting::load(host.root_owner().canonical_path()).await;
+    listen_with_routing(endpoint, websocket, host, cancellation, routing).await
 }
 
 async fn listen_with_routing(

@@ -127,6 +127,7 @@ pub struct InviteRequest {
     pub label: Option<String>,
     pub ttl_secs: u64,
     pub max_uses: u32,
+    /// Admin grants enrolled devices permission to revoke directory peers.
     #[serde(default)]
     pub control: bool,
 }
@@ -161,6 +162,7 @@ pub struct HostJoinRequest {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// The consumed invitation determines the enrolled role.
 pub struct DeviceJoinRequest {
     pub peer_id: PeerId,
     pub display_name: String,
@@ -260,6 +262,8 @@ pub struct HeartbeatRequest {
 #[serde(rename_all = "camelCase")]
 pub struct Heartbeat {
     pub directory_revision: u64,
+    pub relay_urls: Vec<RelayEndpoint>,
+    pub relay_auth_token: Option<String>,
     pub revoked_peers: Vec<PeerId>,
     pub authorized_devices: Vec<DeviceEntry>,
 }

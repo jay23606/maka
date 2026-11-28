@@ -24,8 +24,11 @@ use super::{
 use crate::{Result, peer::validate_bearer};
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    extract::{DefaultBodyLimit, FromRequest, Request, State},
+    http::{
+        HeaderMap, StatusCode,
+        header::{AUTHORIZATION, CONNECTION},
+    },
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -47,6 +50,34 @@ pub(super) struct Public {
     pub(super) relay_auth_token: Option<String>,
 }
 
+struct TimedJson<T>(T);
+
+impl<S, T> FromRequest<S> for TimedJson<T>
+where
+    S: Send + Sync,
+    T: serde::de::DeserializeOwned,
+{
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> std::result::Result<Self, Response> {
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            Json::<T>::from_request(request, state),
+        )
+        .await
+        {
+            Ok(Ok(Json(value))) => Ok(Self(value)),
+            Ok(Err(error)) => Err(error.into_response()),
+            Err(_) => Err((
+                StatusCode::REQUEST_TIMEOUT,
+                [(CONNECTION, "close")],
+                "request body deadline exceeded",
+            )
+                .into_response()),
+        }
+    }
+}
+
 type ApiResult<T> = std::result::Result<T, Error>;
 
 impl IntoResponse for Error {
@@ -56,6 +87,7 @@ impl IntoResponse for Error {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::Invalid(_) => StatusCode::BAD_REQUEST,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(error) => {
                 tracing::error!(%error, "Maka Server directory operation failed");
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -106,7 +138,7 @@ async fn health(State(api): State<Api>) -> ApiResult<Json<Health>> {
 async fn invite(
     State(api): State<Api>,
     headers: HeaderMap,
-    Json(request): Json<InviteRequest>,
+    TimedJson(request): TimedJson<InviteRequest>,
 ) -> ApiResult<Json<Invite>> {
     let admin = TokenHash::new(bearer(&headers)?);
     Ok(Json(api.invite(Some(admin), request).await?))
@@ -115,7 +147,7 @@ async fn invite(
 async fn host_join(
     State(api): State<Api>,
     headers: HeaderMap,
-    Json(request): Json<HostJoinRequest>,
+    TimedJson(request): TimedJson<HostJoinRequest>,
 ) -> ApiResult<Json<HostJoined>> {
     Ok(Json(api.join_host(bearer(&headers)?, request).await?))
 }
@@ -123,7 +155,7 @@ async fn host_join(
 async fn device_join(
     State(api): State<Api>,
     headers: HeaderMap,
-    Json(request): Json<DeviceJoinRequest>,
+    TimedJson(request): TimedJson<DeviceJoinRequest>,
 ) -> ApiResult<Json<DeviceJoined>> {
     let invite = bearer(&headers)?;
     let device_token = Enrollment::Device
@@ -148,7 +180,7 @@ async fn device_join(
 async fn heartbeat(
     State(api): State<Api>,
     headers: HeaderMap,
-    Json(request): Json<HeartbeatRequest>,
+    TimedJson(request): TimedJson<HeartbeatRequest>,
 ) -> ApiResult<Json<Heartbeat>> {
     let token = TokenHash::new(bearer(&headers)?);
     for route in &request.relay_urls {
@@ -156,9 +188,19 @@ async fn heartbeat(
             .validate()
             .map_err(|_| Error::Invalid("invalid Host relay route"))?;
     }
+    let public = api.public;
     Ok(Json(
         api.store
-            .transaction(move |db, now| directory::heartbeat(db, token, request, now))
+            .transaction(move |db, now| {
+                directory::heartbeat(
+                    db,
+                    token,
+                    request,
+                    now,
+                    public.relay_urls.clone(),
+                    public.relay_auth_token.clone(),
+                )
+            })
             .await?,
     ))
 }
@@ -178,7 +220,7 @@ async fn directory(State(api): State<Api>, headers: HeaderMap) -> ApiResult<Json
 async fn revoke(
     State(api): State<Api>,
     headers: HeaderMap,
-    Json(request): Json<RevokeRequest>,
+    TimedJson(request): TimedJson<RevokeRequest>,
 ) -> ApiResult<Json<Revoked>> {
     let token = TokenHash::new(bearer(&headers)?);
     Ok(Json(
@@ -191,20 +233,21 @@ async fn revoke(
 async fn notify(
     State(api): State<Api>,
     headers: HeaderMap,
-    Json(notification): Json<Notification>,
+    TimedJson(notification): TimedJson<Notification>,
 ) -> ApiResult<StatusCode> {
     let token = TokenHash::new(bearer(&headers)?);
     api.store
         .transaction(move |db, _| directory::require_host(db, token))
         .await?;
-    if let Some(queue) = api.notifications
-        && let Err(error) = queue.try_send(notification)
-    {
-        tracing::warn!(
-            full = matches!(error, mpsc::error::TrySendError::Full(_)),
-            "Maka Server notification queue unavailable"
-        );
-    }
+    let queue = api
+        .notifications
+        .ok_or(Error::Unavailable("notification webhook is not configured"))?;
+    queue.try_send(notification).map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => Error::Unavailable("notification queue is full"),
+        mpsc::error::TrySendError::Closed(_) => {
+            Error::Unavailable("notification worker is unavailable")
+        }
+    })?;
     Ok(StatusCode::ACCEPTED)
 }
 

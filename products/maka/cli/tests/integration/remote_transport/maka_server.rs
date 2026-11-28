@@ -18,7 +18,10 @@
  */
 
 use super::{output, read_logs, spawn_ready, stop};
-use crate::host_support::{Host, Sandbox, command_for};
+use crate::{
+    candidate::CandidateFixture,
+    host_support::{Host, Sandbox, command_for},
+};
 use http_body_util::{BodyExt as _, Empty};
 use hyper::{
     Request, Response,
@@ -27,16 +30,19 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::TokioIo;
+use maka_host_runtime::application::host::{Client, PeerId};
 use maka_remote_pairing::{DeviceIdentity, parse_peer_id};
 use maka_remote_transport::{
     PeerAccessRevoked, PeerConnection, PeerEndpoint, Relay, TlsTrust,
     maka_server::{
-        Invite, InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerOptions,
-        Notification,
+        DeviceRole, Invite, InviteRequest, InviteRole, MakaServer, MakaServerClient,
+        MakaServerOptions, Notification, ServerReady,
     },
 };
 use serde_json::{Value, json};
-use std::{convert::Infallible, process::Stdio, time::Duration};
+use std::{
+    convert::Infallible, os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration,
+};
 use tokio::{
     net::TcpListener,
     sync::oneshot,
@@ -46,49 +52,123 @@ use tokio::{
 
 #[tokio::test]
 async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restart() {
-    timeout(Duration::from_secs(120), async {
+    timeout(Duration::from_secs(180), async {
         let a = Sandbox::new().await.unwrap();
         let b = Sandbox::new().await.unwrap();
+        let mut alpha = CandidateFixture::new(a.root.clone());
+        let mut beta = CandidateFixture::new(b.root.clone());
         let executable = crate::maka_executable();
         let command = || command_for(&executable, &a.home, &a.workspace);
-        let server_command = |relay: &str, api: &str| {
+        let server_command = |relay: &str, api: &str, token: &str| {
             let mut command = command();
-            command.args([
-                "server", "up", "--https", relay, "--api-https", api, "--quic", "127.0.0.1:0",
-                "--self-signed", "--tls-san", "127.0.0.1", "--relay-auth-token", "fixture-relay",
-                "--state-dir",
-            ]).arg(a.directory.path().join("server"));
+            command
+                .args([
+                    "server",
+                    "up",
+                    "--https",
+                    relay,
+                    "--api-https",
+                    api,
+                    "--quic",
+                    "127.0.0.1:0",
+                    "--self-signed",
+                    "--tls-san",
+                    "127.0.0.1",
+                    "--relay-auth-token",
+                    token,
+                    "--state-dir",
+                ])
+                .arg(a.directory.path().join("server"));
             command
         };
-        let (server, ready) = spawn_ready(server_command("127.0.0.1:0", "127.0.0.1:0"), Stdio::inherit()).await;
+        let (server, ready) = spawn_ready(
+            server_command("127.0.0.1:0", "127.0.0.1:0", "fixture-relay"),
+            Stdio::inherit(),
+        )
+        .await;
+        let key_file = a.directory.path().join("server/server-tls.json");
+        assert_eq!(
+            std::fs::metadata(key_file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let origin = ready["serverUrl"].as_str().unwrap();
         let pin = ready["certSha256"].as_str().unwrap();
         let admin = ready["adminToken"].as_str().unwrap();
-        let client = MakaServerClient::new(origin, TlsTrust::LeafSha256(hex::decode(pin).unwrap().try_into().unwrap())).unwrap();
+        let client = MakaServerClient::new(
+            origin,
+            TlsTrust::LeafSha256(hex::decode(pin).unwrap().try_into().unwrap()),
+        )
+        .unwrap();
         let health = client.health().await.unwrap();
         assert_eq!(health.directory_revision, 0);
-        assert_eq!(health.relay_urls[0].quic_port, Some(ready["quicAddr"].as_str().unwrap().parse::<std::net::SocketAddr>().unwrap().port()));
+        assert_eq!(
+            health.relay_urls[0].quic_port,
+            Some(
+                ready["quicAddr"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap()
+                    .port()
+            )
+        );
 
         let mut invite = command();
-        invite.args(["server", "invite", "--server", origin, "--admin-token", admin,
-            "--cert-sha256", pin, "--role", "host", "--max-uses", "2"]);
+        invite.args([
+            "server",
+            "invite",
+            "--server",
+            origin,
+            "--admin-token",
+            admin,
+            "--cert-sha256",
+            pin,
+            "--role",
+            "host",
+            "--max-uses",
+            "2",
+        ]);
         let invite: Invite = serde_json::from_value(output(invite).await).unwrap();
         assert_eq!(invite.server_url, origin);
         assert_eq!(invite.cert_sha256.as_deref(), Some(pin));
 
         let mut join_a = command();
-        join_a.args(["host", "join", origin, "--token", &invite.token,
-            "--cert-sha256", pin, "--name", "Alpha", "--root"]).arg(&a.root);
+        join_a
+            .args([
+                "host",
+                "join",
+                origin,
+                "--token",
+                &invite.token,
+                "--cert-sha256",
+                pin,
+                "--name",
+                "Alpha",
+                "--root",
+            ])
+            .arg(&a.root);
         let mut join_b = command_for(&executable, &b.home, &b.workspace);
-        join_b.args(["host", "join", origin, "--token", &invite.token,
-            "--cert-sha256", pin, "--name", "Beta", "--root"]).arg(&b.root);
+        join_b
+            .args([
+                "host",
+                "join",
+                origin,
+                "--token",
+                &invite.token,
+                "--cert-sha256",
+                pin,
+                "--name",
+                "Beta",
+                "--root",
+            ])
+            .arg(&b.root);
         let (joined_a, joined_b) = tokio::join!(output(join_a), output(join_b));
 
         let mut first = Host::spawn_with(&executable, &a.root, &a.home, &a.workspace).unwrap();
         let mut second = Host::spawn_with(&executable, &b.root, &b.home, &b.workspace).unwrap();
         let (local_a, local_b) = tokio::join!(first.ready(), second.ready());
-        let (mut local_a, _) = local_a.unwrap();
-        let (mut local_b, _) = local_b.unwrap();
+        let (mut local_a, socket_a) = local_a.unwrap();
+        let (mut local_b, socket_b) = local_b.unwrap();
 
         loop {
             let directory = client.directory(admin).await.unwrap();
@@ -97,84 +177,376 @@ async fn directory_enrolls_two_real_hosts_revokes_live_peers_and_survives_restar
             }
             sleep(Duration::from_millis(100)).await;
         }
-        let device_invite = client.invite(admin, &invite_request(InviteRole::Device)).await.unwrap();
+        let device_invite = client
+            .invite(admin, &invite_request(InviteRole::Device))
+            .await
+            .unwrap();
         let identity = DeviceIdentity::generate().unwrap();
         let unused_identity = DeviceIdentity::generate().unwrap();
-        let joined = client.join_device(&device_invite.token, &identity, "Traveler".into()).await.unwrap();
-        assert!(rejection(client.join_device(&device_invite.token, &unused_identity, "Other".into()).await).contains("401"));
+        let joined = client
+            .join_device(&device_invite.token, &identity, "Traveler".into())
+            .await
+            .unwrap();
+        assert!(
+            rejection(
+                client
+                    .join_device(&device_invite.token, &unused_identity, "Other".into())
+                    .await
+            )
+            .contains("401")
+        );
         let directory = joined.directory;
-        let mut names: Vec<_> = directory.hosts.iter().map(|host| host.display_name.as_str()).collect();
+        let mut names: Vec<_> = directory
+            .hosts
+            .iter()
+            .map(|host| host.display_name.as_str())
+            .collect();
         names.sort_unstable();
         assert_eq!(names, ["Alpha", "Beta"]);
-        assert!(directory.hosts.iter().all(|host| host.online && host.capabilities == ["native-peer"]));
+        assert!(
+            directory
+                .hosts
+                .iter()
+                .all(|host| host.online && host.capabilities == ["native-peer"])
+        );
         for join in [joined_a, joined_b] {
-            assert!(directory.hosts.iter().any(|host| Some(host.root_id.as_str()) == join["rootId"].as_str()
-                && Some(host.peer_id.as_str()) == join["peerId"].as_str()));
+            assert!(
+                directory
+                    .hosts
+                    .iter()
+                    .any(
+                        |host| Some(host.root_id.as_str()) == join["rootId"].as_str()
+                            && Some(host.peer_id.as_str()) == join["peerId"].as_str()
+                    )
+            );
         }
         let relays = directory.hosts.iter().map(|host| &host.relay_urls[0]);
-        assert!(relays.clone().all(|route| route.url == health.relay_urls[0].url));
-        let relay = Relay::new(&directory.hosts[0].relay_urls[0], None, directory.relay_auth_token).unwrap();
+        assert!(
+            relays
+                .clone()
+                .all(|route| route.url == health.relay_urls[0].url)
+        );
+        let relay = Relay::new(
+            &directory.hosts[0].relay_urls[0],
+            None,
+            directory.relay_auth_token,
+        )
+        .unwrap();
         let peers = PeerEndpoint::bind(&identity, &[relay], true).await.unwrap();
-        let peer_a = directory.hosts[0].peer_id.as_str();
-        let peer_b = directory.hosts[1].peer_id.as_str();
-        let (connection_a, connection_b) = tokio::join!(connect(&peers, peer_a), connect(&peers, peer_b));
+        let route_to = |name| {
+            directory
+                .hosts
+                .iter()
+                .find(|host| host.display_name == name)
+                .unwrap()
+                .peer_id
+                .as_str()
+        };
+        let peer_a = route_to("Alpha");
+        let peer_b = route_to("Beta");
+        let (connection_a, connection_b) =
+            tokio::join!(connect(&peers, peer_a), connect(&peers, peer_b));
 
         let peer_id = identity.public_key().to_string();
-        let denied = client.revoke(&joined.device_token, peer_id.clone().try_into().unwrap()).await;
+        let local_peer = PeerId::new(peer_id.clone()).unwrap();
+        assert!(
+            Client::revoke_peer_access(&socket_a, local_a.epoch(), &local_peer)
+                .await
+                .unwrap()
+        );
+        timeout(Duration::from_secs(20), connection_a.closed())
+            .await
+            .unwrap();
+        assert!(connection_a.access_revoked());
+
+        // Re-enrollment changes the revoked peer's directory row. A later new
+        // peer is a witness that Alpha has applied that delta.
+        let rejoin = client
+            .invite(admin, &invite_request(InviteRole::Device))
+            .await
+            .unwrap();
+        let rejoined = client
+            .join_device(&rejoin.token, &identity, "Traveler".into())
+            .await
+            .unwrap();
+        let witness = client
+            .invite(admin, &invite_request(InviteRole::Device))
+            .await
+            .unwrap();
+        client
+            .join_device(&witness.token, &unused_identity, "Witness".into())
+            .await
+            .unwrap();
+        let witness_peer = unused_identity.public_key().to_string();
+        let listed = wait_for_grant(&socket_a, local_a.epoch(), &witness_peer).await;
+        assert!(listed.iter().all(|peer| peer.peer_id != peer_id));
+        wait_for_grant(&socket_b, local_b.epoch(), &witness_peer).await;
+        assert_revoked(&peers, peer_a).await;
+        let mut still_connected = connection_b.connect_client().await.unwrap();
+        read_logs(&mut still_connected).await;
+        still_connected.close().await.unwrap();
+
+        first.quit(&mut local_a).await.unwrap();
+        let mut candidate = command().into_std();
+        candidate
+            .args(["host", "candidate", "--root"])
+            .arg(&a.root)
+            .args([
+                "--expected-root-id",
+                &alpha.root_id,
+                "--startup-attempt-id",
+                &uuid::Uuid::new_v4().to_string(),
+                "--idle-grace-ms",
+                "120000",
+                "--initial-connection-timeout-ms",
+                "30000",
+            ]);
+        alpha.child = Some(
+            candidate
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .unwrap(),
+        );
+        let registration = alpha.wait_for_registration();
+        let epoch = serde_json::from_value(registration["hostEpoch"].clone()).unwrap();
+        let socket = Path::new(registration["endpoint"].as_str().unwrap());
+        let mut local_a = Client::connect(socket, Some(epoch)).await.unwrap();
+        read_logs(&mut local_a).await;
+        assert_revoked(&peers, peer_a).await;
+
+        let denied = client
+            .revoke(&rejoined.device_token, peer_id.clone().try_into().unwrap())
+            .await;
         assert!(rejection(denied).contains("403"));
         let mut revoke = command();
-        revoke.args(["server", "devices", "revoke", "--server", origin, "--token", admin,
-            "--cert-sha256", pin, "--peer-id", &peer_id]);
+        revoke.args([
+            "server",
+            "devices",
+            "revoke",
+            "--server",
+            origin,
+            "--token",
+            admin,
+            "--cert-sha256",
+            pin,
+            "--peer-id",
+            &peer_id,
+        ]);
         let revoked = output(revoke).await;
         assert_eq!(revoked["revoked"], true);
         let revision = revoked["directoryRevision"].as_u64().unwrap();
         assert!(revision > directory.directory_revision);
-        for connection in [&connection_a, &connection_b] {
-            timeout(Duration::from_secs(20), connection.closed()).await.unwrap();
-            assert!(connection.access_revoked());
-        }
-        for peer in [peer_a, peer_b] {
-            match peers.connect(&parse_peer_id(peer).unwrap()).await {
-                Ok(connection) => {
-                    assert!(connection.connect_client().await.is_err());
-                    connection.closed().await;
-                    assert!(connection.access_revoked());
-                }
-                Err(error) => assert!(error.is::<PeerAccessRevoked>(), "{error}"),
-            }
-        }
-        assert!(rejection(client.directory(&joined.device_token).await).contains("401"));
+        timeout(Duration::from_secs(20), connection_b.closed())
+            .await
+            .unwrap();
+        assert!(connection_b.access_revoked());
+        assert_revoked(&peers, peer_b).await;
+        assert!(rejection(client.directory(&rejoined.device_token).await).contains("401"));
         peers.close().await;
 
+        second.quit(&mut local_b).await.unwrap();
+        let witness_revocation = client
+            .revoke(admin, witness_peer.clone().try_into().unwrap())
+            .await
+            .unwrap();
+        assert!(witness_revocation.revoked);
+        let (release, held) = oneshot::channel();
+        let (locked, acquired) = oneshot::channel();
+        let database = a.directory.path().join("server/server.sqlite");
+        let writer = tokio::task::spawn_blocking(move || {
+            let mut db = rusqlite::Connection::open(database).unwrap();
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            locked.send(()).unwrap();
+            let _ = held.blocking_recv();
+            tx.rollback().unwrap();
+        });
+        acquired.await.unwrap();
+
+        let mut second = Host::spawn_with(&executable, &b.root, &b.home, &b.workspace).unwrap();
+        let (mut local_b, socket_b) = second.ready().await.unwrap();
+        read_logs(&mut local_b).await;
+        let stale_route =
+            [Relay::new(&health.relay_urls[0], None, Some("fixture-relay".into())).unwrap()];
+        let stale = PeerEndpoint::bind(&unused_identity, &stale_route, true)
+            .await
+            .unwrap();
+        let key = parse_peer_id(peer_b).unwrap();
+        let attempt = timeout(Duration::from_secs(2), async {
+            stale.connect(&key).await?.connect_client().await
+        })
+        .await;
+        assert!(
+            !matches!(attempt, Ok(Ok(_))),
+            "stale grant allowed access before the first heartbeat"
+        );
+        assert!(
+            Client::remote_access_status(&socket_b, local_b.epoch(), None)
+                .await
+                .unwrap()
+                .connected_relays
+                .is_empty()
+        );
+        release.send(()).unwrap();
+        writer.await.unwrap();
+        stale.close().await;
+
+        let next_relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let next_addr = next_relay.local_addr().unwrap();
         stop(server).await;
         assert!(client.health().await.is_err());
-        timeout(Duration::from_secs(3), read_logs(&mut local_a)).await.unwrap();
-        timeout(Duration::from_secs(3), read_logs(&mut local_b)).await.unwrap();
-        second.quit(&mut local_b).await.unwrap();
-        let mut second = Host::spawn_with(&executable, &b.root, &b.home, &b.workspace).unwrap();
-        let (mut local_b, _) = second.ready().await.unwrap();
-        read_logs(&mut local_b).await;
+        timeout(Duration::from_secs(3), read_logs(&mut local_a))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(3), read_logs(&mut local_b))
+            .await
+            .unwrap();
 
-        let (server, restarted) = spawn_ready(server_command(
-            ready["relayHttpsAddr"].as_str().unwrap(), ready["apiHttpsAddr"].as_str().unwrap(),
-        ), Stdio::inherit()).await;
+        drop(next_relay);
+        let (server, restarted) = spawn_ready(
+            server_command(
+                &next_addr.to_string(),
+                ready["apiHttpsAddr"].as_str().unwrap(),
+                "rotated-relay",
+            ),
+            Stdio::inherit(),
+        )
+        .await;
         assert!(restarted.get("adminToken").is_none());
         assert_eq!(restarted["certSha256"], ready["certSha256"]);
+        assert_ne!(restarted["relayHttpsAddr"], ready["relayHttpsAddr"]);
         let mut hosts = command();
-        hosts.args(["server", "hosts", "--server", origin, "--token", admin, "--cert-sha256", pin]);
+        hosts.args([
+            "server",
+            "hosts",
+            "--server",
+            origin,
+            "--token",
+            admin,
+            "--cert-sha256",
+            pin,
+        ]);
         let restored = output(hosts).await;
-        for expected in directory.hosts {
-            assert!(restored["hosts"].as_array().unwrap().iter().any(|host|
-                host["rootId"] == expected.root_id.as_str() && host["peerId"] == expected.peer_id.as_str()
-                    && host["relayUrls"][0]["url"] == expected.relay_urls[0].url));
+        for expected in &directory.hosts {
+            assert!(
+                restored["hosts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|host| host["rootId"] == expected.root_id.as_str()
+                        && host["peerId"] == expected.peer_id.as_str())
+            );
         }
         let mut devices = command();
-        devices.args(["server", "devices", "list", "--server", origin, "--token", admin, "--cert-sha256", pin]);
-        assert_eq!(output(devices).await, json!({"authorizedDevices": [], "revokedPeers": [peer_id], "directoryRevision": revision}));
-        first.quit(&mut local_a).await.unwrap();
+        devices.args([
+            "server",
+            "devices",
+            "list",
+            "--server",
+            origin,
+            "--token",
+            admin,
+            "--cert-sha256",
+            pin,
+        ]);
+        let listed = output(devices).await;
+        assert_eq!(listed["authorizedDevices"], json!([]));
+        assert!(
+            listed["revokedPeers"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(peer_id))
+        );
+        assert!(
+            listed["revokedPeers"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(witness_peer))
+        );
+        assert!(
+            listed["directoryRevision"].as_u64().unwrap() >= witness_revocation.directory_revision
+        );
+
+        let invite = client
+            .invite(admin, &invite_request(InviteRole::Device))
+            .await
+            .unwrap();
+        let newcomer = DeviceIdentity::generate().unwrap();
+        let enrolled = client
+            .join_device(&invite.token, &newcomer, "New device".into())
+            .await
+            .unwrap();
+        let relay = client.health().await.unwrap().relay_urls.remove(0);
+        let auth = enrolled.directory.relay_auth_token;
+        assert_eq!(auth.as_deref(), Some("rotated-relay"));
+        let routes = [Relay::new(&relay, None, auth).unwrap()];
+        let newcomer = PeerEndpoint::bind(&newcomer, &routes, true).await.unwrap();
+        let (a_connection, b_connection) =
+            tokio::join!(connect(&newcomer, peer_a), connect(&newcomer, peer_b));
+        a_connection.close();
+        b_connection.close();
+        newcomer.close().await;
+        let revoked = PeerEndpoint::bind(&unused_identity, &routes, true)
+            .await
+            .unwrap();
+        assert_revoked(&revoked, peer_b).await;
+        revoked.close().await;
+        for root in [&a.root, &b.root] {
+            let membership: Value = serde_json::from_slice(
+                &tokio::fs::read(root.join("maka-server.json"))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(membership["relayAuthToken"], "rotated-relay");
+            assert_eq!(membership["relayUrls"][0]["url"], relay.url);
+        }
+
+        local_a.quit().await.unwrap();
+        assert!(alpha.wait_for_exit().success());
         second.quit(&mut local_b).await.unwrap();
+        assert!(alpha.cleanup());
+        assert!(beta.cleanup());
         stop(server).await;
-    }).await.expect("Maka Server end-to-end test timed out");
+    })
+    .await
+    .expect("Maka Server end-to-end test timed out");
+}
+
+async fn wait_for_grant(
+    path: &Path,
+    epoch: uuid::Uuid,
+    peer_id: &str,
+) -> Vec<maka_host_runtime::application::host::HostPeerAccess> {
+    timeout(Duration::from_secs(20), async {
+        loop {
+            let listed = Client::list_peer_access(path, epoch).await.unwrap();
+            if listed.iter().any(|peer| peer.peer_id == peer_id) {
+                return listed;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn assert_revoked(peers: &PeerEndpoint, peer_id: &str) {
+    timeout(Duration::from_secs(20), async {
+        match peers.connect(&parse_peer_id(peer_id).unwrap()).await {
+            Ok(connection) => {
+                assert!(connection.connect_client().await.is_err());
+                connection.closed().await;
+                assert!(connection.access_revoked());
+            }
+            Err(error) => assert!(error.is::<PeerAccessRevoked>(), "{error}"),
+        }
+    })
+    .await
+    .unwrap();
 }
 
 async fn connect(peers: &PeerEndpoint, peer_id: &str) -> PeerConnection {
@@ -220,6 +592,122 @@ fn rejection<T>(result: maka_remote_transport::Result<T>) -> String {
     }
 }
 
+async fn local_server(path: &Path, webhook: Option<reqwest::Url>) -> (MakaServer, ServerReady) {
+    MakaServer::bind(MakaServerOptions {
+        state_dir: path.to_owned(),
+        relay_http: Some("127.0.0.1:0".parse().unwrap()),
+        relay_https: None,
+        quic: None,
+        api_http: Some("127.0.0.1:0".parse().unwrap()),
+        api_https: None,
+        advertise_host: None,
+        credentials: None,
+        publish_pin: false,
+        relay_auth_token: None,
+        admin_token: None,
+        notify_webhook: webhook,
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn device_revoke_authority_comes_from_the_invite() {
+    let temp = tempfile::tempdir().unwrap();
+    let (server, ready) = local_server(temp.path(), None).await;
+    let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+    let admin = ready.admin_token.unwrap();
+    let invite = client
+        .invite(&admin, &invite_request(InviteRole::Device))
+        .await
+        .unwrap();
+    let device = DeviceIdentity::generate().unwrap();
+    let peer_id = device.public_key().to_string();
+    let proof = device.sign_enrollment(format!("device\n{}", invite.token).as_bytes());
+    let forged = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap()
+        .post(format!("{}api/v1/devices/join", ready.server_url))
+        .bearer_auth(&invite.token)
+        .json(&json!({"peerId": peer_id, "displayName": "Traveler", "proof": hex::encode(proof), "role": "control"}))
+        .send().await.unwrap();
+    assert_eq!(forged.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    let ordinary = client
+        .join_device(&invite.token, &device, "Traveler".into())
+        .await
+        .unwrap();
+    let target: maka_remote_transport::maka_server::PeerId = peer_id.try_into().unwrap();
+    assert!(rejection(client.revoke(&ordinary.device_token, target.clone()).await).contains("403"));
+
+    let invite = client
+        .invite(
+            &admin,
+            &InviteRequest {
+                control: true,
+                ..invite_request(InviteRole::Device)
+            },
+        )
+        .await
+        .unwrap();
+    let controller = DeviceIdentity::generate().unwrap();
+    let control = client
+        .join_device(&invite.token, &controller, "Owner".into())
+        .await
+        .unwrap();
+    assert!(
+        control
+            .directory
+            .authorized_devices
+            .iter()
+            .any(
+                |entry| entry.peer_id.as_str() == controller.public_key().to_string()
+                    && matches!(entry.role, DeviceRole::Control)
+            )
+    );
+    assert!(
+        client
+            .revoke(&control.device_token, target)
+            .await
+            .unwrap()
+            .revoked
+    );
+    assert!(rejection(client.directory(&ordinary.device_token).await).contains("401"));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn api_releases_slow_bodies_and_bounds_open_connections() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let (server, ready) = local_server(temp.path(), None).await;
+    let addr = ready.api_http_addr.unwrap();
+    let mut slow = tokio::net::TcpStream::connect(addr).await.unwrap();
+    slow.write_all(b"POST /api/v1/devices/join HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 32\r\n\r\n{").await.unwrap();
+    let mut response = String::new();
+    timeout(Duration::from_secs(7), slow.read_to_string(&mut response))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(response.starts_with("HTTP/1.1 408 "), "{response}");
+    let mut occupied = Vec::new();
+    for _ in 0..128 {
+        let mut connection = tokio::net::TcpStream::connect(addr).await.unwrap();
+        connection
+            .write_all(b"GET /api/v1/health HTTP/1.1\r\n")
+            .await
+            .unwrap();
+        occupied.push(connection);
+    }
+    let mut excess = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let closed = timeout(Duration::from_secs(2), excess.read(&mut [0]))
+        .await
+        .unwrap();
+    assert!(matches!(closed, Ok(0)) || closed.is_err());
+    drop(occupied);
+    let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+    assert!(client.health().await.unwrap().ok);
+    server.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn webhook_delivery_does_not_wait_on_a_stalled_or_unavailable_destination() {
     timeout(Duration::from_secs(20), async {
@@ -258,22 +746,7 @@ async fn webhook_delivery_does_not_wait_on_a_stalled_or_unavailable_destination(
                 .await
                 .unwrap();
         });
-        let (server, ready) = MakaServer::bind(MakaServerOptions {
-            state_dir: temp.path().to_owned(),
-            relay_http: Some("127.0.0.1:0".parse().unwrap()),
-            relay_https: None,
-            quic: None,
-            api_http: Some("127.0.0.1:0".parse().unwrap()),
-            api_https: None,
-            advertise_host: None,
-            credentials: None,
-            publish_pin: false,
-            relay_auth_token: None,
-            admin_token: None,
-            notify_webhook: Some(webhook),
-        })
-        .await
-        .unwrap();
+        let (server, ready) = local_server(temp.path(), Some(webhook)).await;
         let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
         let token = ready.admin_token.unwrap();
         let invite = client
@@ -305,14 +778,29 @@ async fn webhook_delivery_does_not_wait_on_a_stalled_or_unavailable_destination(
             received.await.unwrap(),
             json!({"title": "Build finished", "message": "Preview ready"})
         );
+        for _ in 0..32 {
+            client
+                .notify(&enrolled.host_token, &notification)
+                .await
+                .unwrap();
+        }
+        assert!(
+            rejection(client.notify(&enrolled.host_token, &notification).await).contains("503")
+        );
         acknowledge.send(()).unwrap();
         tasks.join_next().await.unwrap().unwrap();
-        timeout(
-            Duration::from_secs(1),
-            client.notify(&enrolled.host_token, &notification),
-        )
+        timeout(Duration::from_secs(1), async {
+            loop {
+                match client.notify(&enrolled.host_token, &notification).await {
+                    Ok(()) => break,
+                    Err(error) if error.to_string().contains("503") => {
+                        sleep(Duration::from_millis(10)).await
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        })
         .await
-        .unwrap()
         .unwrap();
         assert!(client.health().await.unwrap().ok);
         server.shutdown().await.unwrap();
@@ -323,11 +811,11 @@ async fn webhook_delivery_does_not_wait_on_a_stalled_or_unavailable_destination(
 
 #[tokio::test]
 async fn server_up_can_enroll_and_serve_a_colocated_host() {
-    use maka_host_runtime::application::host::Client;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     timeout(Duration::from_secs(60), async {
         let sandbox = Sandbox::new().await.unwrap();
+        let mut fixture = CandidateFixture::new(sandbox.root.clone());
         let mut child = command_for(&crate::maka_executable(), &sandbox.home, &sandbox.workspace)
             .args([
                 "server",
@@ -370,6 +858,7 @@ async fn server_up_can_enroll_and_serve_a_colocated_host() {
         read_logs(&mut client).await;
         client.close().await.unwrap();
         stop(child).await;
+        assert!(fixture.cleanup());
     })
     .await
     .expect("co-located Host test timed out");

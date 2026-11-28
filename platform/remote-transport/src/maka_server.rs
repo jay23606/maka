@@ -42,7 +42,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::TcpListener,
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
     task::JoinSet,
 };
 use tokio_rustls::TlsAcceptor;
@@ -86,6 +86,7 @@ pub struct MakaServer {
     relay: RelayServer,
     api: api::Api,
     tasks: JoinSet<Result<()>>,
+    directory_worker: tokio::task::JoinHandle<Result<()>>,
     stop: CancellationToken,
 }
 
@@ -183,12 +184,17 @@ impl MakaServer {
                 maka_event_log::root::prepare_directory(&options.state_dir)
             })
             .await??;
-            let (store, admin_token) =
+            let (store, worker, admin_token) =
                 directory::Store::open(&state_dir, options.admin_token).await?;
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((relay_urls, store, admin_token))
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                relay_urls,
+                store,
+                worker,
+                admin_token,
+            ))
         }
         .await;
-        let (relay_urls, store, admin_token) = match initialized {
+        let (relay_urls, store, directory_worker, admin_token) = match initialized {
             Ok(initialized) => initialized,
             Err(error) => {
                 if let Err(shutdown) = relay.shutdown().await {
@@ -230,17 +236,25 @@ impl MakaServer {
             }),
         };
         let router = api::router(api.clone());
+        let permits = Arc::new(Semaphore::new(128));
         if let Some(listener) = http {
-            tasks.spawn(serve(listener, None, router.clone(), stop.clone()));
+            tasks.spawn(serve(
+                listener,
+                None,
+                router.clone(),
+                stop.clone(),
+                permits.clone(),
+            ));
         }
         if let Some(listener) = https {
-            tasks.spawn(serve(listener, api_tls, router, stop.clone()));
+            tasks.spawn(serve(listener, api_tls, router, stop.clone(), permits));
         }
         Ok((
             Self {
                 relay,
                 api,
                 tasks,
+                directory_worker,
                 stop,
             },
             ready,
@@ -284,8 +298,13 @@ impl MakaServer {
         while let Some(task) = self.tasks.join_next().await {
             result = result.and(task.map_err(Into::into).and_then(|result| result));
         }
-        self.api.store.drain().await;
-        result.and(self.relay.shutdown().await)
+        drop(self.api);
+        let directory = self
+            .directory_worker
+            .await
+            .map_err(Into::into)
+            .and_then(|result| result);
+        result.and(directory).and(self.relay.shutdown().await)
     }
 }
 
@@ -317,6 +336,7 @@ async fn serve(
     tls: Option<TlsAcceptor>,
     router: Router,
     stop: CancellationToken,
+    permits: Arc<Semaphore>,
 ) -> Result<()> {
     let mut connections = JoinSet::new();
     let result = loop {
@@ -324,17 +344,26 @@ async fn serve(
             () = stop.cancelled() => break Ok(()),
             Some(result) = connections.join_next() => {
                 if let Err(error) = result {
-                    break Err(error.into());
+                    tracing::warn!(%error, "Maka Server API connection task failed");
                 }
             }
             accepted = listener.accept() => {
                 let (stream, _) = match accepted {
                     Ok(accepted) => accepted,
-                    Err(error) => break Err(error.into()),
+                    Err(error) => {
+                        tracing::warn!(%error, "Maka Server API accept failed");
+                        tokio::select! {
+                            () = stop.cancelled() => break Ok(()),
+                            () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        }
+                        continue;
+                    }
                 };
+                let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
                 let router = router.clone();
                 let tls = tls.clone();
                 connections.spawn(async move {
+                    let _permit = permit;
                     if let Some(tls) = tls {
                         match tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await {
                             Ok(Ok(stream)) => serve_http(stream, router).await,

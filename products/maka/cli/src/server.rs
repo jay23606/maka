@@ -312,7 +312,7 @@ impl ServerUp {
             let mut event = serde_json::to_value(&ready)?;
             event["kind"] = "ready".into();
             println!("{event}");
-            if let Some(owner) = &host {
+            if let Some(owner) = host {
                 let trust = if self.self_signed && ready.api_https_addr.is_some() {
                     let mut pin = [0; 32];
                     hex::decode_to_slice(
@@ -326,14 +326,18 @@ impl ServerUp {
                 } else {
                     TlsTrust::System
                 };
-                membership::join_local(owner, &server, &ready.server_url, trust).await?;
+                Ok(Some(
+                    membership::join_local(owner, &server, &ready.server_url, trust).await?,
+                ))
+            } else {
+                Ok(None)
             }
-            Ok::<(), HostError>(())
         }
         .await;
-        if let Err(error) = initialize_host {
-            return Err::<(), _>(error).and(server.shutdown().await);
-        }
+        let host = match initialize_host {
+            Ok(host) => host,
+            Err(error) => return Err::<(), HostError>(error).and(server.shutdown().await),
+        };
         let control = run_server(server, &cancel);
         let Some(owner) = host else {
             return control.await;
@@ -386,11 +390,11 @@ impl HostJoin {
         let name = self
             .name
             .unwrap_or_else(|| membership::root_name(owner.canonical_path()));
-        let result = membership::join(&owner, &client, trust, &self.token, name).await?;
+        let result = membership::join(owner, &client, trust, &self.token, name).await?;
         println!(
             "{}",
             json!({
-                "rootId": owner.root_id(),
+                "rootId": result.root_id,
                 "peerId": result.peer_id,
                 "serverUrl": result.server_url,
                 "relayUrls": result.relay_urls,

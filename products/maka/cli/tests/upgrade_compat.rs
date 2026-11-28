@@ -186,6 +186,8 @@ struct CapsuleManifest {
     #[serde(default)]
     host_peer_id: Option<String>,
     #[serde(default)]
+    locally_revoked_peer_id: Option<String>,
+    #[serde(default)]
     host_pairing_invite: bool,
     #[serde(default)]
     project_mcp_trusted: bool,
@@ -1628,6 +1630,13 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             )
             .await
             .unwrap();
+        let locally_revoked_peer_id = format!("compat-locally-revoked-{nonce}");
+        let locally_revoked = PeerId::new(locally_revoked_peer_id.clone()).unwrap();
+        settings
+            .grant_host_peer_access(locally_revoked.clone(), COMPAT_PEER_GRANT.into())
+            .await
+            .unwrap();
+        assert!(settings.revoke_host_peer_access(locally_revoked).await.unwrap());
         save_compat_relay(
             &settings,
             maka_config::remote_access::RelayAuthUpdate::Replace(COMPAT_RELAY_TOKEN.into()),
@@ -1670,6 +1679,7 @@ async fn produce_capsule(bin: &Path, capsule_dir: &Path) -> CapsuleManifest {
             execution_authority,
             migrations,
             host_peer_id: Some(host_peer_id),
+            locally_revoked_peer_id: Some(locally_revoked_peer_id),
             host_pairing_invite: true,
             project_mcp_trusted: true,
             remote_relay_configured: true,
@@ -1853,10 +1863,6 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     let dirs = EnvDirs::in_base(&canonical_base);
     dirs.prepare();
 
-    if let Some(fixture) = &manifest.maka_server {
-        maka_server_compat::verify(capsule_dir, &dirs, fixture).await;
-    }
-
     // Snapshot the old canonical event before the Host runs migration 54.
     let queued_before = capture_queued_before_upgrade(&dirs.root, &manifest.primary_session_id);
 
@@ -1902,10 +1908,20 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     };
 
     // Stage 1: Cold startup & in-place schema/data migrations.
+    let maka_server = if let Some(fixture) = &manifest.maka_server {
+        let (server, client) = maka_server_compat::reopen(capsule_dir, &dirs, fixture).await;
+        Some((server, client, fixture))
+    } else {
+        None
+    };
     let mut host = Host::spawn_with(bin, &dirs.root, &dirs.home, &dirs.workspace)
         .unwrap_or_else(|e| panic!("spawn Host {}: {e}", bin.display()));
     let outcome = AssertUnwindSafe(async {
         let (mut client, _) = host.ready().await.expect("Host ready");
+        if let Some((server, directory, fixture)) = maka_server {
+            maka_server_compat::verify_live(server, directory, fixture).await;
+        }
+
 
         verify_queued_after_upgrade(&queued_before);
         let found = call(
@@ -2537,6 +2553,15 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         }
         save_compat_relay(&settings, RelayAuthUpdate::Clear).await;
         assert!(!settings.remote_access_config().await.unwrap().relays[0].has_auth_token);
+
+        if let Some(peer_id) = &manifest.locally_revoked_peer_id {
+            let peer = PeerId::new(peer_id.clone()).unwrap();
+            settings
+                .sync_host_peer_access(COMPAT_PEER_GRANT.into(), vec![peer.clone()], Vec::new())
+                .await
+                .unwrap();
+            assert!(!settings.has_host_peer_access(peer, COMPAT_PEER_GRANT.into()).await.unwrap());
+        }
 
         let peer = PeerId::new(
             manifest

@@ -463,7 +463,7 @@ impl CandidateFixture {
         }
     }
 
-    fn cleanup(&mut self) -> bool {
+    pub(super) fn cleanup(&mut self) -> bool {
         match self.cleanup {
             FixtureCleanup::Confirmed => return true,
             FixtureCleanup::Unconfirmed => return false,

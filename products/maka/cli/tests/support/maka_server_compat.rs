@@ -20,15 +20,12 @@
 use super::{EnvDirs, build_command};
 use maka_remote_transport::{
     TlsTrust,
-    maka_server::{
-        HeartbeatRequest, InviteRequest, InviteRole, MakaServer, MakaServerClient,
-        MakaServerOptions,
-    },
+    maka_server::{InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerOptions},
     server::RelayTls,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path;
+use std::{net::SocketAddr, path::Path, time::Duration};
 
 const ADMIN: &str = "maka-directory-compat-fixture";
 
@@ -40,7 +37,11 @@ pub(super) struct Fixture {
     revision: u64,
 }
 
-async fn start(path: &Path, admin_token: Option<String>) -> (MakaServer, MakaServerClient, String) {
+async fn start(
+    path: &Path,
+    admin_token: Option<String>,
+    api: SocketAddr,
+) -> (MakaServer, MakaServerClient, String) {
     let address = "127.0.0.1:0".parse().unwrap();
     let credentials = RelayTls::persistent_self_signed(path.to_owned(), vec!["127.0.0.1".into()])
         .await
@@ -52,7 +53,7 @@ async fn start(path: &Path, admin_token: Option<String>) -> (MakaServer, MakaSer
         relay_https: Some(address),
         quic: None,
         api_http: None,
-        api_https: Some(address),
+        api_https: Some(api),
         advertise_host: None,
         credentials: Some(credentials),
         publish_pin: true,
@@ -71,7 +72,12 @@ async fn start(path: &Path, admin_token: Option<String>) -> (MakaServer, MakaSer
 }
 
 pub(super) async fn produce(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> Fixture {
-    let (server, client, pin) = start(&capsule_dir.join("maka-server"), Some(ADMIN.into())).await;
+    let (server, client, pin) = start(
+        &capsule_dir.join("maka-server"),
+        Some(ADMIN.into()),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await;
     let invite = client
         .invite(
             ADMIN,
@@ -118,8 +124,25 @@ pub(super) async fn produce(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> F
     }
 }
 
-pub(super) async fn verify(capsule_dir: &Path, dirs: &EnvDirs, fixture: &Fixture) {
-    let (server, client, pin) = start(&capsule_dir.join("maka-server"), None).await;
+pub(super) async fn reopen(
+    capsule_dir: &Path,
+    dirs: &EnvDirs,
+    fixture: &Fixture,
+) -> (MakaServer, MakaServerClient) {
+    let membership = tokio::fs::read(dirs.root.join("maka-server.json"))
+        .await
+        .unwrap();
+    let membership: Value = serde_json::from_slice(&membership).unwrap();
+    assert_eq!(membership["rootId"], fixture.root_id);
+    assert_eq!(membership["peerId"], fixture.peer_id);
+    let origin: reqwest::Url = membership["serverUrl"].as_str().unwrap().parse().unwrap();
+    let port = origin.port().unwrap();
+    let (server, client, pin) = start(
+        &capsule_dir.join("maka-server"),
+        None,
+        ([127, 0, 0, 1], port).into(),
+    )
+    .await;
     assert_eq!(pin, fixture.pin);
     let directory = client.directory(ADMIN).await.unwrap();
     assert_eq!(directory.directory_revision, fixture.revision);
@@ -129,29 +152,28 @@ pub(super) async fn verify(capsule_dir: &Path, dirs: &EnvDirs, fixture: &Fixture
     assert_eq!(host.root_id.as_str(), fixture.root_id);
     assert_eq!(host.peer_id.as_str(), fixture.peer_id);
     assert_eq!(host.display_name, "Compat Host");
-
-    let membership = std::fs::read(dirs.root.join("maka-server.json")).unwrap();
-    let membership: Value = serde_json::from_slice(&membership).unwrap();
-    assert_eq!(membership["rootId"], fixture.root_id);
-    assert_eq!(membership["peerId"], fixture.peer_id);
     assert_eq!(
         membership["relayUrls"],
         serde_json::to_value(&host.relay_urls).unwrap()
     );
-    let heartbeat = client
-        .heartbeat(
-            membership["hostToken"].as_str().unwrap(),
-            &HeartbeatRequest {
-                capabilities: vec!["compat".into()],
-                relay_urls: host.relay_urls.clone(),
-                since_revision: Some(fixture.revision),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(heartbeat.directory_revision, fixture.revision + 1);
-    let directory = client.directory(ADMIN).await.unwrap();
-    assert_eq!(directory.hosts[0].capabilities, ["compat"]);
-    assert!(directory.hosts[0].online);
+    (server, client)
+}
+
+pub(super) async fn verify_live(server: MakaServer, client: MakaServerClient, fixture: &Fixture) {
+    let health = client.health().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let directory = client.directory(ADMIN).await.unwrap();
+            let host = &directory.hosts[0];
+            if host.online && host.relay_urls == health.relay_urls {
+                assert_eq!(host.capabilities, ["native-peer"]);
+                assert!(directory.directory_revision > fixture.revision);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("reopened Host did not heartbeat with the new relay");
     server.shutdown().await.unwrap();
 }

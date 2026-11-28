@@ -26,16 +26,18 @@ use maka_remote_transport::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Borrow,
     io::{self, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const FILE: &str = "maka-server.json";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Membership {
-    root_id: RootId,
+    pub(super) root_id: RootId,
     pub(super) peer_id: PeerId,
     pub(crate) server_url: String,
     pub(crate) host_token: String,
@@ -44,7 +46,7 @@ pub(crate) struct Membership {
     trust: Trust,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Trust {
     System,
@@ -101,6 +103,46 @@ impl Membership {
             .collect()
     }
 
+    pub(crate) async fn refresh_relays(
+        &mut self,
+        owner: Arc<RootOwner>,
+        relay_urls: Vec<RelayEndpoint>,
+        relay_auth_token: Option<String>,
+    ) -> Result<bool, HostError> {
+        if self.relay_urls == relay_urls && self.relay_auth_token == relay_auth_token {
+            return Ok(false);
+        }
+        let updated = Self {
+            relay_urls,
+            relay_auth_token,
+            ..self.clone()
+        };
+        updated.relays()?;
+        updated.persist(owner).await?;
+        *self = updated;
+        Ok(true)
+    }
+
+    async fn persist<T: Borrow<RootOwner> + Send + 'static>(
+        &self,
+        owner: T,
+    ) -> Result<T, HostError> {
+        let data = serde_json::to_vec(self)?;
+        Ok(tokio::task::spawn_blocking(move || -> io::Result<T> {
+            let root = owner.borrow();
+            root.validate_current()?;
+            let dir = root.canonical_path();
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            file.write_all(&data)?;
+            file.as_file().sync_all()?;
+            file.persist(dir.join(FILE))?;
+            #[cfg(unix)]
+            std::fs::File::open(dir)?.sync_all()?;
+            Ok(owner)
+        })
+        .await??)
+    }
+
     pub(crate) fn verify_identity(&self, root_id: &str, peer_id: &str) -> Result<(), HostError> {
         if self.root_id.as_str() != root_id || self.peer_id.as_str() != peer_id {
             return Err("Maka Server membership belongs to another Host identity".into());
@@ -124,13 +166,13 @@ pub(super) fn root_name(path: &Path) -> String {
 }
 
 pub(super) async fn join(
-    owner: &RootOwner,
+    owner: RootOwner,
     client: &MakaServerClient,
     trust: TlsTrust,
     invite: &str,
     name: String,
 ) -> Result<Membership, HostError> {
-    let (root_id, identity) = identity(owner).await?;
+    let (root_id, identity) = identity(&owner).await?;
     let peer_id = identity.public_key().to_string();
     if let Some(existing) = Membership::load(owner.canonical_path().to_owned()).await? {
         existing.verify_identity(root_id.as_str(), &peer_id)?;
@@ -141,7 +183,7 @@ pub(super) async fn join(
     let joined = client
         .join_host(invite, &identity, root_id.clone(), name)
         .await?;
-    save(
+    let (_, membership) = save(
         owner,
         root_id,
         peer_id.try_into()?,
@@ -149,23 +191,24 @@ pub(super) async fn join(
         trust,
         joined,
     )
-    .await
+    .await?;
+    Ok(membership)
 }
 
 pub(super) async fn join_local(
-    owner: &RootOwner,
+    owner: RootOwner,
     server: &MakaServer,
     server_url: &str,
     trust: TlsTrust,
-) -> Result<(), HostError> {
-    let (root_id, identity) = identity(owner).await?;
+) -> Result<RootOwner, HostError> {
+    let (root_id, identity) = identity(&owner).await?;
     let peer_id = identity.public_key().to_string();
     if let Some(existing) = Membership::load(owner.canonical_path().to_owned()).await? {
         existing.verify_identity(root_id.as_str(), &peer_id)?;
         if existing.server_url != server_url {
             return Err("this State Root has already joined a different Maka Server".into());
         }
-        return Ok(());
+        return Ok(owner);
     }
     let joined = server
         .join_local_host(
@@ -174,7 +217,7 @@ pub(super) async fn join_local(
             root_name(owner.canonical_path()),
         )
         .await?;
-    save(
+    let (owner, _) = save(
         owner,
         root_id,
         peer_id.try_into()?,
@@ -183,18 +226,17 @@ pub(super) async fn join_local(
         joined,
     )
     .await?;
-    Ok(())
+    Ok(owner)
 }
 
 async fn save(
-    owner: &RootOwner,
+    owner: RootOwner,
     root_id: RootId,
     peer_id: PeerId,
     server_url: &str,
     trust: TlsTrust,
     joined: HostJoined,
-) -> Result<Membership, HostError> {
-    owner.validate_current()?;
+) -> Result<(RootOwner, Membership), HostError> {
     let membership = Membership {
         root_id,
         peer_id,
@@ -204,17 +246,5 @@ async fn save(
         relay_auth_token: joined.directory.relay_auth_token,
         trust: trust.into(),
     };
-    let root = owner.canonical_path().to_owned();
-    let data = serde_json::to_vec(&membership)?;
-    tokio::task::spawn_blocking(move || -> io::Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(&root)?;
-        file.write_all(&data)?;
-        file.as_file().sync_all()?;
-        file.persist(root.join(FILE))?;
-        #[cfg(unix)]
-        std::fs::File::open(root)?.sync_all()?;
-        Ok(())
-    })
-    .await??;
-    Ok(membership)
+    Ok((membership.persist(owner).await?, membership))
 }

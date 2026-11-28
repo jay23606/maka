@@ -361,6 +361,10 @@ impl Host {
         &self.identity
     }
 
+    pub fn root_owner(&self) -> &Arc<maka_event_log::root::RootOwner> {
+        &self.root
+    }
+
     pub fn root_id(&self) -> &str {
         self.root.root_id()
     }
